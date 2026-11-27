@@ -1,0 +1,354 @@
+import AppKit
+import SwiftUI
+import ServiceManagement
+import Combine
+
+@MainActor final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate {
+    lazy var model = AppModel()
+    let searchShortcuts: SearchShortcutPreferences
+    private var shortcutObserver: AnyCancellable?
+
+    override init() {
+        searchShortcuts = SearchShortcutPreferences()
+        super.init()
+    }
+
+    init(searchShortcuts: SearchShortcutPreferences) {
+        self.searchShortcuts = searchShortcuts
+        super.init()
+    }
+    private var networkService: NetworkSwitchController?
+    var networkSwitch: NetworkSwitchController {
+        if let networkService { return networkService }
+        let service = NetworkSwitchController(model: model, monitor: OfficeNetworkMonitor(),
+                                             resumeMenu: CommandLine.arguments.contains("--resume-network"))
+        networkService = service
+        return service
+    }
+    private var syncService: DAVSyncController?
+    private var quitAfterSync = false
+    var webDAV: DAVSyncController {
+        if let syncService { return syncService }
+        let service = DAVSyncController(model: model)
+        service.onIdle = { [weak self] in
+            guard let self else { return }
+            if self.quitAfterSync {
+                self.quitAfterSync = false
+                NSApp.reply(toApplicationShouldTerminate: true)
+            } else { self.releaseEditorCachesIfNeeded() }
+        }
+        syncService = service
+        return service
+    }
+    var window: NSWindow?
+    var settingsWindow: NSWindow?
+    var status: NSStatusItem?
+    private var idleAfterWrite: AnyCancellable?
+    private var handingOff = false
+    var showStatus: Bool { UserDefaults.standard.object(forKey: "menuBar") as? Bool ?? true }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        buildMenu()
+        setStatus(showStatus)
+        if NetworkSwitchController.enabled() { networkSwitch.start() }
+        if showStatus && CommandLine.arguments.contains("--menu-bar") {
+            NSApp.setActivationPolicy(.accessory)
+        } else {
+            showWindow()
+        }
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showWindow()
+        return true
+    }
+    func applicationDidBecomeActive(_ notification: Notification) {
+        guard window != nil else { return }
+        model.reload()
+        if DAVSyncController.automaticEnabled() { webDAV.schedule() }
+    }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !model.busy, model.savePendingText() else { return .terminateCancel }
+        networkService?.stop()
+        if syncService?.hasPendingWork == true {
+            quitAfterSync = true
+            return .terminateLater
+        }
+        return .terminateNow
+    }
+    @objc func showWindow() {
+        NSApp.setActivationPolicy(.regular)
+        if window == nil {
+            let content = WorkspaceView(model: model, searchShortcuts: searchShortcuts, settings: showSettings)
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 980, height: 610),
+                             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+            w.title = "AutoHosts"
+            w.titleVisibility = .hidden
+            w.toolbarStyle = .unifiedCompact
+            w.isReleasedWhenClosed = false
+            w.contentViewController = NSHostingController(rootView: content)
+            w.setFrame(NSRect(x: 0, y: 0, width: 980, height: 638), display: false)
+            w.center()
+            w.setFrameAutosaveName("AutoHostsWorkspace")
+            w.delegate = self
+            window = w
+            if DAVSyncController.automaticEnabled() { webDAV.schedule() }
+        }
+        window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender !== window || model.savePendingText()
+    }
+    func windowWillClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSWindow else { return }
+        if closed === window { window = nil }
+        if closed === settingsWindow { settingsWindow = nil }
+        if window == nil && settingsWindow == nil {
+            if showStatus {
+                NSApp.setActivationPolicy(.accessory)
+                DispatchQueue.main.async {
+                    closed.contentViewController = nil
+                    closed.contentView = nil
+                    DispatchQueue.main.async {
+                        _ = malloc_zone_pressure_relief(nil, 0)
+                        self.releaseEditorCachesIfNeeded()
+                    }
+                }
+            }
+            else { NSApp.terminate(nil) }
+        }
+    }
+    // SwiftUI and accessibility can keep process-wide caches after all views are released.
+    // Check once on close. Only an over-budget editor hands its menu to a clean instance.
+    private func releaseEditorCachesIfNeeded() {
+        guard showStatus, window == nil, settingsWindow == nil, !handingOff, syncService?.hasPendingWork != true else { return }
+        if let networkService, networkService.hasPendingWork {
+            networkService.whenIdle = { [weak self] in self?.releaseEditorCachesIfNeeded() }
+            return
+        }
+        if model.busy {
+            idleAfterWrite = model.$busy.dropFirst().first(where: { !$0 }).receive(on: DispatchQueue.main)
+                .sink { [weak self] _ in self?.releaseEditorCachesIfNeeded() }
+            return
+        }
+        var usage = rusage_info_v2()
+        let result = withUnsafeMutablePointer(to: &usage) {
+            $0.withMemoryRebound(to: rusage_info_t?.self, capacity: 1) { proc_pid_rusage(getpid(), RUSAGE_INFO_V2, $0) }
+        }
+        guard result == 0, usage.ri_phys_footprint > 48 * 1024 * 1024,
+              Bundle.main.bundleURL.pathExtension == "app" else { return }
+        handingOff = true
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.activates = false
+        configuration.arguments = ["--menu-bar", "--resume-network"]
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { replacement, _ in
+            DispatchQueue.main.async {
+                self.handingOff = false
+                guard let replacement, replacement.processIdentifier != getpid() else { return }
+                if self.window == nil && self.settingsWindow == nil && self.showStatus && !self.model.busy {
+                    NSApp.terminate(nil)
+                } else {
+                    replacement.terminate()
+                }
+            }
+        }
+    }
+    @objc func showSettings() {
+        if settingsWindow == nil {
+            let content = SettingsView(delegate: self, menuBar: showStatus)
+            let w = NSWindow(contentViewController: NSHostingController(rootView: content))
+            w.title = "AutoHosts 设置"
+            w.styleMask = [.titled, .closable]
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.center()
+            settingsWindow = w
+        }
+        settingsWindow?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    func setStatus(_ show: Bool) {
+        if show && status == nil {
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            let mark = NSImage(named: "MenuMark") ?? NSImage(systemSymbolName: "doc.plaintext", accessibilityDescription: "AutoHosts")
+            mark?.size = NSSize(width: 18, height: 18)
+            mark?.isTemplate = true
+            item.button?.image = mark
+            item.button?.setAccessibilityLabel("AutoHosts")
+            item.button?.toolTip = "AutoHosts"
+            let menu = NSMenu()
+            menu.delegate = self
+            item.menu = menu
+            status = item
+        } else if !show, let status {
+            NSStatusBar.system.removeStatusItem(status)
+            self.status = nil
+        }
+    }
+    @objc func newGroup() { showWindow(); NotificationCenter.default.post(name: .newGroup, object: nil) }
+    @objc func matchNetwork() { Task { await networkSwitch.matchNow() } }
+    @objc func toggleOriginal() {
+        showWindow()
+        NotificationCenter.default.post(name: .toggleHostsOriginal, object: nil)
+    }
+    @objc func toggleSidebar() {
+        showWindow()
+        NotificationCenter.default.post(name: .toggleHostsSidebar, object: nil)
+    }
+    @objc func searchAll() { showWindow(); NotificationCenter.default.post(name: .searchAllHosts, object: nil) }
+    @objc func find() { showWindow(); NotificationCenter.default.post(name: .findHosts, object: nil) }
+    @objc func saveDraft() { model.savePendingText() }
+    @objc func toggle(_ sender: NSMenuItem) {
+        if let id = sender.representedObject as? UUID, let group = model.groups.first(where: { $0.id == id }) { model.toggle(group) }
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        model.reload()
+        menu.removeAllItems()
+        menu.autoenablesItems = false
+        let heading = menu.addItem(withTitle: "分组 · 已启用 \(model.active.count) 个", action: nil, keyEquivalent: "")
+        heading.isEnabled = false
+        for group in model.groups {
+            let item = menu.addItem(withTitle: group.name, action: #selector(toggle(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = group.id
+            item.state = model.active[group.id] == nil ? .off : .on
+            item.isEnabled = !model.busy && model.document != nil
+        }
+        menu.addItem(.separator())
+        if let networkService, networkService.preferences.enabled {
+            let info = menu.addItem(withTitle: networkService.status.components(separatedBy: .newlines).first ?? "网络自动切换", action: nil, keyEquivalent: "")
+            info.isEnabled = false
+            menu.addItem(withTitle: "重新匹配网络", action: #selector(matchNetwork), keyEquivalent: "").target = self
+            menu.addItem(.separator())
+        }
+        menu.addItem(withTitle: "打开 AutoHosts", action: #selector(showWindow), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 AutoHosts", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+    func buildMenu() {
+        let bar = NSMenu()
+        func submenu(_ title: String) -> NSMenu {
+            let parent = bar.addItem(withTitle: title, action: nil, keyEquivalent: "")
+            let menu = NSMenu(title: title)
+            parent.submenu = menu
+            return menu
+        }
+        let app = submenu("AutoHosts")
+        app.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
+        app.addItem(.separator())
+        app.addItem(withTitle: "退出 AutoHosts", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        let file = submenu("文件")
+        file.addItem(withTitle: "新建分组…", action: #selector(newGroup), keyEquivalent: "n").target = self
+        file.addItem(withTitle: "保存草稿", action: #selector(saveDraft), keyEquivalent: "s").target = self
+        file.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        let edit = submenu("编辑")
+        for (label, action, key) in [("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"),
+                                      ("拷贝", "copy:", "c"), ("粘贴", "paste:", "v"), ("全选", "selectAll:", "a")] {
+            edit.addItem(withTitle: label, action: Selector(action), keyEquivalent: key)
+        }
+        edit.addItem(.separator())
+        let documentSearch = edit.addItem(withTitle: "查找当前文档…", action: #selector(find), keyEquivalent: "")
+        let globalSearch = edit.addItem(withTitle: "全局搜索…", action: #selector(searchAll), keyEquivalent: "")
+        documentSearch.identifier = SearchCommand.document.menuID
+        globalSearch.identifier = SearchCommand.all.menuID
+        documentSearch.target = self
+        globalSearch.target = self
+        shortcutObserver = searchShortcuts.$bindings.sink { bindings in
+            bindings.document.apply(to: documentSearch)
+            bindings.all.apply(to: globalSearch)
+        }
+
+        let view = submenu("显示")
+        let sidebar = view.addItem(withTitle: "显示或隐藏侧栏", action: #selector(toggleSidebar), keyEquivalent: "s")
+        sidebar.keyEquivalentModifierMask = [.control, .command]
+        sidebar.target = self
+        let original = view.addItem(withTitle: "查看或关闭 hosts 原文", action: #selector(toggleOriginal), keyEquivalent: "u")
+        original.keyEquivalentModifierMask = [.command, .option]
+        original.target = self
+        let windows = submenu("窗口")
+        windows.addItem(withTitle: "打开主窗口", action: #selector(showWindow), keyEquivalent: "0").target = self
+        windows.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        NSApp.windowsMenu = windows
+        NSApp.mainMenu = bar
+    }
+}
+
+private struct SettingsView: View {
+    let delegate: AppDelegate
+    @ViewState var menuBar: Bool
+    @ViewState var serviceStatus = ""
+    @ViewState private var tab = SettingsTab.general
+
+    init(delegate: AppDelegate, menuBar: Bool) {
+        self.delegate = delegate
+        _menuBar = ViewState(initialValue: menuBar)
+    }
+
+    private enum SettingsTab: Hashable {
+        case general, network, sync, shortcuts
+        var height: CGFloat {
+            switch self {
+            case .general: return 140
+            case .network: return 300
+            case .sync: return 278
+            case .shortcuts: return 185
+            }
+        }
+    }
+
+    var body: some View {
+        TabView(selection: $tab) {
+            general.tabItem { Label("通用", systemImage: "gearshape") }.tag(SettingsTab.general)
+            NetworkSettingsView(controller: delegate.networkSwitch, model: delegate.model)
+                .tabItem { Label("网络", systemImage: "network") }.tag(SettingsTab.network)
+            DAVSettingsView(sync: delegate.webDAV)
+                .tabItem { Label("同步", systemImage: "arrow.triangle.2.circlepath") }.tag(SettingsTab.sync)
+            SearchShortcutSettingsView(preferences: delegate.searchShortcuts)
+                .tabItem { Label("快捷键", systemImage: "keyboard") }.tag(SettingsTab.shortcuts)
+        }.frame(width: 464, height: tab.height)
+        .onChange(of: tab) { _, newTab in
+            guard let window = delegate.settingsWindow else { return }
+            var frame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 464, height: newTab.height))
+            frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
+            window.setFrame(frame, display: true)
+        }
+    }
+
+    private var general: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("菜单栏入口").fontWeight(.medium)
+                    Text("开启后，关闭主窗口仍会在菜单栏运行。").font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Toggle("在菜单栏显示 AutoHosts", isOn: $menuBar).labelsHidden().toggleStyle(.switch).controlSize(.small)
+                    .onChange(of: menuBar) { _, show in
+                        UserDefaults.standard.set(show, forKey: "menuBar")
+                        delegate.setStatus(show)
+                    }
+            }
+            Divider()
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("系统写入服务").fontWeight(.medium)
+                    Text(serviceStatus).font(.caption).foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("系统设置…") { SMAppService.openSystemSettingsLoginItems() }.controlSize(.small)
+            }
+        }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onAppear { updateStatus() }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in updateStatus() }
+    }
+    private func updateStatus() {
+        switch SMAppService.daemon(plistName: Service.plist).status {
+        case .enabled: serviceStatus = "已批准 · 按需启动"
+        case .requiresApproval: serviceStatus = "等待系统批准"
+        case .notRegistered: serviceStatus = "首次应用规则时启用"
+        default: serviceStatus = "尚未就绪"
+        }
+    }
+}

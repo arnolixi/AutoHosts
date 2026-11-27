@@ -1,0 +1,9 @@
+.build/
+build/
+.DS_Store
+__pycache__/
+*.p12
+*.pfx
+*.keychain
+*.keychain-db
+.env
