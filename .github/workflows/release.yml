@@ -66,6 +66,7 @@ jobs:
           export AUTOHOSTS_SIGN_IDENTITY="$(shasum -a 1 "$keys/cert.der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
           [[ "$AUTOHOSTS_SIGN_IDENTITY" == "$(plutil -extract AutoHostsReleaseCertificate raw Resources/Info.plist)" ]]
           unset RELEASE_P12 P12_PASSWORD
+          umask 022
           Scripts/build.sh
       - name: Package and sign update feed
         if: steps.release.outputs.skip != 'true'
@@ -73,7 +74,7 @@ jobs:
           AUTOHOSTS_UPDATE_KEY: ${{ secrets.AUTOHOSTS_UPDATE_KEY }}
         run: |
           for binary in build/AutoHosts.app/Contents/MacOS/{AutoHosts,AutoHostsWriter}; do
-            lipo -verify_arch arm64 x86_64 "$binary"
+            lipo "$binary" -verify_arch arm64 x86_64
           done
           ditto -c -k --sequesterRsrc --keepParent build/AutoHosts.app build/AutoHosts.zip
           xcrun swift Scripts/package-release.swift
