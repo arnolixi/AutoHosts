@@ -1,8 +1,10 @@
 # AutoHosts
 
-用 Swift、SwiftUI 和 AppKit 实现的 macOS hosts 分组管理工具。支持 macOS 14 及以上，使用系统框架，本地构建无需下载第三方依赖。
+用 Swift、SwiftUI 和 AppKit 实现的 macOS hosts 分组管理工具。支持 macOS 14 及以上，自更新使用 Sparkle。首次从源码构建会下载并核对指定版本的 Sparkle。
 
 ## 开始使用
+
+Apple Silicon 和 Intel Mac 均可从 [最新 Release](https://github.com/arnolixi/AutoHosts/releases/latest) 下载通用 ZIP 包，解压后将 AutoHosts 移入“应用程序”。公开包使用项目专用代码签名和 Ed25519 更新签名。当前版本尚未经过 Apple Developer ID 公证。
 
 获取源码后，可在 Finder 中打开项目文件夹。
 
@@ -57,6 +59,18 @@ HTTP 会以明文传输分组内容和登录凭据。HTTPS 默认使用 macOS �
 默认手动同步。打开自动同步后，应用会在打开主窗口、返回主窗口及保存分组改动后同步；空闲期间没有定时轮询。首次同步会合并两端各自的分组，独立创建的同名分组用数字后缀区分。两台设备修改或删除同一分组时，在“设置 → 同步”选择冲突分组采用的版本。远端删除的分组若在本机启用，需要先手动停用。
 
 目录需要允许读取和写入文件，更新已有文件会使用强 ETag 条件写入；没有强 ETag 的服务器使用 WebDAV 独占写锁并重新核对内容。发生并发写入时应用提示重新同步。断开连接会移除本机连接信息和钥匙串中的密码，分组和服务器文件均会保留。[HTTP 条件请求](https://www.rfc-editor.org/rfc/rfc9110.html#name-if-match)
+
+## 应用内更新
+
+从应用菜单、菜单栏入口或“设置 → 更新”选择“检查更新…”。Sparkle 显示可用版本，下载并验证更新包，确认后重启安装。也可以开启每日自动检查。更新前会保存编辑中的草稿，等待当前系统写入与 WebDAV 同步完成后可继续安装。
+
+默认更新仓库是 `arnolixi/AutoHosts`。可以填写其他公开仓库的 `owner/repo` 或 GitHub HTTPS 地址。更新源应在 Latest Release 提供签名的 `appcast.xml` 和对应通用 ZIP。官方安装包只接受内置公钥签署的更新，因此镜像可以原样分发签名文件；独立发行的 fork 需要在首次构建时配置自己的更新公钥、默认仓库和签名密钥。
+
+## 自动发布
+
+在 `Resources/Info.plist` 中递增显示版本和构建号并推送到 `main`，Actions 会构建通用应用、签名并自动创建版本标签和 GitHub Release。也支持推送匹配的 `vX.Y.Z` 标签或手动运行发布工作流。发布先上传 ZIP 和更新清单到草稿，完成后公开。测试可在本地运行，发布流水线仅构建和发布。
+
+仓库的 Actions Secrets 包括 `AUTOHOSTS_RELEASE_P12`（Base64 编码的发布代码签名身份）、`AUTOHOSTS_P12_PASSWORD` 和 `AUTOHOSTS_UPDATE_KEY`（Sparkle Ed25519 私钥）。更新公钥位于 Info.plist 的 `SUPublicEDKey`。维护同一发行渠道时需要保留签名密钥。构建机使用临时钥匙串。
 
 ## 构建与验证
 

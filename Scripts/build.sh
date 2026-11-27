@@ -5,7 +5,21 @@ app="$PWD/build/AutoHosts.app"
 bundle="$app/Contents"
 cache="$PWD/.build/modules"
 mkdir -p "$cache" "$bundle/MacOS" "$bundle/Library/LaunchDaemons" "$bundle/Resources"
-opts=(-swift-version 5 -O -whole-module-optimization -target "$(uname -m)-apple-macos14.0" -module-cache-path "$cache")
+opts=(-swift-version 5 -O -whole-module-optimization -module-cache-path "$cache")
+sdk="$(./Scripts/sparkle.sh)"
+architectures=("$(uname -m)")
+if [[ "${AUTOHOSTS_UNIVERSAL:-0}" == 1 ]]; then architectures=(arm64 x86_64); fi
+compile() {
+    local output="$1" arch
+    shift
+    local slices=()
+    for arch in "${architectures[@]}"; do
+        local slice="$PWD/.build/$(basename "$output")-$arch"
+        xcrun swiftc "${opts[@]}" -target "$arch-apple-macos14.0" "$@" -o "$slice"
+        slices+=("$slice")
+    done
+    if [[ ${#slices[@]} == 1 ]]; then cp "${slices[0]}" "$output"; else lipo -create "${slices[@]}" -output "$output"; fi
+}
 identity="${AUTOHOSTS_SIGN_IDENTITY:--}"
 generated="$PWD/.build/BuildSigner.swift"
 if [[ "$identity" != "-" ]]; then
@@ -20,14 +34,22 @@ fi
 # Keep an unchanged, signed helper across UI-only builds. macOS binds its grant to that executable.
 writer="$bundle/MacOS/AutoHostsWriter"
 stamp="$PWD/.build/signed-writer.sha256"
-writer_key="$({ shasum -a 256 Sources/Core/*.swift Sources/Helper/*.swift "$generated" Scripts/build.sh; xcrun swiftc --version; xcrun --show-sdk-build-version; } | shasum -a 256 | cut -d' ' -f1)"
+writer_key="$({ echo "${architectures[*]}"; shasum -a 256 Sources/Core/*.swift Sources/Helper/*.swift "$generated" Scripts/build.sh; xcrun swiftc --version; xcrun --show-sdk-build-version; } | shasum -a 256 | cut -d' ' -f1)"
 if [[ ! -x "$writer" || ! -f "$stamp" || "$(cat "$stamp")" != "$writer_key" ]] || ! codesign --verify --strict "$writer" 2>/dev/null; then
-    xcrun swiftc "${opts[@]}" "$generated" Sources/Core/*.swift Sources/Helper/main.swift -o "$writer"
+    compile "$writer" "$generated" Sources/Core/*.swift Sources/Helper/main.swift
     chmod 755 "$writer"
     codesign --force --options runtime --timestamp=none --sign "$identity" --identifier local.autohosts.writer "$writer"
     printf '%s\n' "$writer_key" > "$stamp"
 fi
-xcrun swiftc "${opts[@]}" "$generated" Sources/Core/*.swift Sources/App/*.swift -o "$bundle/MacOS/AutoHosts"
+framework="$bundle/Frameworks/Sparkle.framework"
+mkdir -p "$bundle/Frameworks"
+ditto "$sdk/Sparkle.framework" "$framework"
+for component in "$framework"/Versions/B/XPCServices/*.xpc "$framework"/Versions/B/{Autoupdate,Updater.app} "$framework"; do
+    codesign --force --options runtime --timestamp=none --preserve-metadata=entitlements --sign "$identity" "$component"
+done
+cp "$sdk/LICENSE" "$bundle/Resources/Sparkle-LICENSE.txt"
+compile "$bundle/MacOS/AutoHosts" -F "$sdk" -framework Sparkle -Xlinker -rpath -Xlinker @executable_path/../Frameworks \
+    "$generated" Sources/Core/*.swift Sources/App/*.swift
 xcrun swift -module-cache-path "$cache" Scripts/Icon.swift "$bundle/Resources/AutoHosts.icns"
 cp Resources/Info.plist "$bundle/"
 cdhash="$(codesign -dvvv "$writer" 2>&1 | awk -F= '/^CDHash=/{print $2}')"

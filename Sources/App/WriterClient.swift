@@ -29,6 +29,11 @@ private final class ReplyGate {
 }
 
 enum WriterClient {
+    static func retire(legacy: Bool = false) throws {
+        let service = SMAppService.daemon(plistName: legacy ? Service.helperID + ".plist" : Service.plist)
+        if service.status == .enabled || service.status == .requiresApproval { try service.unregister() }
+    }
+
     static func call(request: ApplyRequest?, restore expected: String = "") async throws -> Data {
         let requirement = try Service.peerRequirement(identifier: Service.helperID)
         let service = SMAppService.daemon(plistName: Service.plist)

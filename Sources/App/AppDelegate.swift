@@ -7,6 +7,16 @@ import Combine
     lazy var model = AppModel()
     let searchShortcuts: SearchShortcutPreferences
     private var shortcutObserver: AnyCancellable?
+    lazy var updates: AppUpdates = {
+        let service = AppUpdates()
+        service.prepareToInstall = { [weak self] in
+            guard let self, !self.model.busy, self.model.savePendingText(), self.syncService?.hasPendingWork != true,
+                  self.networkService?.hasPendingWork != true else {
+                throw HostsError("请在当前保存、同步或系统写入完成后，再点“检查更新…”继续安装。")
+            }
+        }
+        return service
+    }()
 
     override init() {
         searchShortcuts = SearchShortcutPreferences()
@@ -49,6 +59,7 @@ import Combine
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         buildMenu()
+        updates.startIfEnabled()
         setStatus(showStatus)
         if NetworkSwitchController.enabled() { networkSwitch.start() }
         if showStatus && CommandLine.arguments.contains("--menu-bar") {
@@ -121,7 +132,7 @@ import Combine
     // SwiftUI and accessibility can keep process-wide caches after all views are released.
     // Check once on close. Only an over-budget editor hands its menu to a clean instance.
     private func releaseEditorCachesIfNeeded() {
-        guard showStatus, window == nil, settingsWindow == nil, !handingOff, syncService?.hasPendingWork != true else { return }
+        guard showStatus, window == nil, settingsWindow == nil, !handingOff, !updates.isBusy, syncService?.hasPendingWork != true else { return }
         if let networkService, networkService.hasPendingWork {
             networkService.whenIdle = { [weak self] in self?.releaseEditorCachesIfNeeded() }
             return
@@ -223,6 +234,7 @@ import Combine
             menu.addItem(.separator())
         }
         menu.addItem(withTitle: "打开 AutoHosts", action: #selector(showWindow), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "检查更新…", action: #selector(AppUpdates.check), keyEquivalent: "").target = updates
         menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 AutoHosts", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -236,6 +248,7 @@ import Combine
             return menu
         }
         let app = submenu("AutoHosts")
+        app.addItem(withTitle: "检查更新…", action: #selector(AppUpdates.check), keyEquivalent: "").target = updates
         app.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         app.addItem(.separator())
         app.addItem(withTitle: "退出 AutoHosts", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
@@ -287,13 +300,14 @@ private struct SettingsView: View {
     }
 
     private enum SettingsTab: Hashable {
-        case general, network, sync, shortcuts
+        case general, network, sync, shortcuts, updates
         var height: CGFloat {
             switch self {
             case .general: return 140
             case .network: return 300
             case .sync: return 278
             case .shortcuts: return 185
+            case .updates: return 166
             }
         }
     }
@@ -307,6 +321,8 @@ private struct SettingsView: View {
                 .tabItem { Label("同步", systemImage: "arrow.triangle.2.circlepath") }.tag(SettingsTab.sync)
             SearchShortcutSettingsView(preferences: delegate.searchShortcuts)
                 .tabItem { Label("快捷键", systemImage: "keyboard") }.tag(SettingsTab.shortcuts)
+            UpdateSettingsView(updates: delegate.updates)
+                .tabItem { Label("更新", systemImage: "arrow.down.circle") }.tag(SettingsTab.updates)
         }.frame(width: 464, height: tab.height)
         .onChange(of: tab) { _, newTab in
             guard let window = delegate.settingsWindow else { return }
