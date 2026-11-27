@@ -20,6 +20,5 @@ if [[ "${1:-}" == "--ui" ]]; then
     for source in Sources/App/*.swift; do
         if [[ "$source" != Sources/App/main.swift ]]; then sources+=("$source"); fi
     done
-    sdk="$(./Scripts/sparkle.sh)"
-    run_suite workspace -F "$sdk" -framework Sparkle -Xlinker -rpath -Xlinker "$sdk" "${sources[@]}" Tests/Workspace/*.swift
+    run_suite workspace "${sources[@]}" Tests/Workspace/*.swift
 fi

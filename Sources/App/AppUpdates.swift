@@ -1,5 +1,4 @@
 import AppKit
-import Sparkle
 import SwiftUI
 
 struct UpdateRepository: Equatable {
@@ -22,100 +21,175 @@ struct UpdateRepository: Equatable {
         name = value
     }
 
-    var feed: String { "https://github.com/" + name + "/releases/latest/download/appcast.xml" }
-
-    func accepts(_ url: URL) -> Bool {
-        guard let c = URLComponents(url: url, resolvingAgainstBaseURL: false),
-              c.scheme == "https", c.host?.lowercased() == "github.com", c.port == nil,
-              c.user == nil, c.password == nil, c.query == nil, c.fragment == nil else { return false }
-        let prefix = "/" + name.lowercased() + "/releases/download/"
-        guard c.percentEncodedPath.lowercased().hasPrefix(prefix) else { return false }
-        let path = c.percentEncodedPath.dropFirst(prefix.count).components(separatedBy: "/")
-        guard path.count == 2, path[0].range(of: #"^v[0-9]+\.[0-9]+\.[0-9]+$"#, options: .regularExpression) != nil else { return false }
-        return path[1] == "AutoHosts-" + path[0].dropFirst() + "-macOS-universal.zip"
+    var feed: URL { URL(string: "https://github.com/" + name + "/releases/latest/download/update.json")! }
+    func archive(_ release: UpdateRelease) -> URL {
+        URL(string: "https://github.com/" + name + "/releases/download/v" + release.version + "/" + release.archive)!
     }
 }
 
-@MainActor final class AppUpdates: NSObject, ObservableObject, SPUUpdaterDelegate {
-    private static let sourceKey = "updates.repository"
-    @Published private(set) var source: UpdateRepository
-    @Published private(set) var automatic: Bool
-    @Published private(set) var error = ""
-    private var controller: SPUStandardUpdaterController?
-    private var install: (() -> Void)?
-    var prepareToInstall: (() throws -> Void)?
-    var isBusy: Bool { install != nil || controller?.updater.sessionInProgress == true }
+private final class UpdateTransport: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+    let limit: Int
+    init(limit: Int) { self.limit = limit }
 
-    override init() {
-        let defaults = UserDefaults.standard
-        source = (try? UpdateRepository(defaults.string(forKey: Self.sourceKey) ?? "")) ?? (try! UpdateRepository(UpdateRepository.official))
-        automatic = defaults.bool(forKey: "SUEnableAutomaticChecks")
-        super.init()
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        let url = request.url, host = url?.host?.lowercased() ?? ""
+        let allowed = host == "github.com" || host.hasSuffix(".githubusercontent.com")
+        completionHandler(url?.scheme == "https" && allowed && url?.user == nil && url?.password == nil ? request : nil)
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {}
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64,
+                    totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+        if totalBytesWritten > limit || totalBytesExpectedToWrite > limit { downloadTask.cancel() }
     }
 
-    private func start() throws -> SPUStandardUpdaterController {
-        if let controller { return controller }
-        let created = SPUStandardUpdaterController(startingUpdater: false, updaterDelegate: self, userDriverDelegate: nil)
-        try created.updater.start()
-        controller = created
-        return created
+    static func file(_ url: URL, limit: Int) async throws -> URL {
+        let policy = UpdateTransport(limit: limit)
+        let config = URLSessionConfiguration.ephemeral
+        config.urlCredentialStorage = nil
+        config.httpShouldSetCookies = false
+        config.timeoutIntervalForResource = 180
+        let session = URLSession(configuration: config, delegate: policy, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        let (temp, response) = try await session.download(from: url, delegate: policy)
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
+            throw HostsError("无法读取更新仓库（HTTP " + String(status) + "）。请确认仓库公开且已发布更新文件。")
+        }
+        guard let bytes = try temp.resourceValues(forKeys: [.fileSizeKey]).fileSize, bytes <= limit else {
+            throw HostsError("更新文件超过大小限制。")
+        }
+        let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.moveItem(at: temp, to: copy)
+        return copy
+    }
+}
+
+@MainActor final class AppUpdates: NSObject, ObservableObject {
+    @Published private(set) var source: UpdateRepository
+    @Published private(set) var automatic: Bool
+    @Published private(set) var status = ""
+    @Published private(set) var isBusy = false
+    private let defaults = UserDefaults.standard
+    private var timer: Timer?
+    private var prepared: UUID?
+    private var exitSignal: FileHandle?
+    var prepareToInstall: (() throws -> Void)?
+
+    override init() {
+        source = (try? UpdateRepository(UserDefaults.standard.string(forKey: "updates.repository") ?? "")) ?? (try! UpdateRepository(""))
+        automatic = UserDefaults.standard.bool(forKey: "updates.automatic")
+        super.init()
+        status = defaults.string(forKey: "updates.lastError") ?? ""
     }
 
     func startIfEnabled() {
+        timer?.invalidate()
+        timer = nil
         guard automatic else { return }
-        do { _ = try start() } catch { self.error = error.localizedDescription }
+        let last = defaults.object(forKey: "updates.lastCheck") as? Date ?? .distantPast
+        timer = Timer.scheduledTimer(withTimeInterval: max(1, min(86400, last.timeIntervalSinceNow + 86400)), repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.automatic else { return }
+                self.defaults.set(Date(), forKey: "updates.lastCheck")
+                await self.inspect(manual: false)
+                self.startIfEnabled()
+            }
+        }
     }
 
     func save(_ text: String, automatic enabled: Bool) throws {
         let next = try UpdateRepository(text)
-        guard next == source || !isBusy else { throw HostsError("更新正在进行。请完成或取消后再切换仓库。") }
-        let changed = next != source
+        guard next == source || !isBusy else { throw HostsError("请在本次更新完成后切换仓库。") }
+        if next != source {
+            discardPrepared()
+            status = ""
+            defaults.removeObject(forKey: "updates.lastCheck")
+        }
         source = next
-        UserDefaults.standard.set(next.name, forKey: Self.sourceKey)
-        let updater = try start().updater
-        updater.automaticallyChecksForUpdates = enabled
         automatic = enabled
-        if changed { updater.resetUpdateCycleAfterShortDelay() }
-        error = ""
+        defaults.set(next.name, forKey: "updates.repository")
+        defaults.set(enabled, forKey: "updates.automatic")
+        startIfEnabled()
     }
 
     @objc func check() {
-        error = ""
-        if let resume = install {
-            do {
-                try prepareToInstall?()
-                install = nil
-                resume()
-            } catch { NSAlert(error: error).runModal() }
-            return
-        }
-        do { try start().checkForUpdates(nil) }
-        catch { self.error = error.localizedDescription; NSAlert(error: error).runModal() }
+        Task { await inspect(manual: true) }
     }
 
-    func feedURLString(for updater: SPUUpdater) -> String? { source.feed }
-
-    func updater(_ updater: SPUUpdater, shouldProceedWithUpdate item: SUAppcastItem, updateCheck: SPUUpdateCheck) throws {
-        let publisher = try UpdateRepository(UpdateRepository.official)
-        guard let url = item.fileURL, source.accepts(url) || publisher.accepts(url) else {
-            throw HostsError("更新包地址不属于已设置的仓库或官方发布仓库。")
+    private func inspect(manual: Bool) async {
+        guard !isBusy else { return }
+        isBusy = true
+        defer { if exitSignal == nil { isBusy = false } }
+        do {
+            if let prepared { if manual { try handOff(prepared) }; return }
+            status = "正在检查更新…"
+            let file = try await UpdateTransport.file(source.feed, limit: 32_768)
+            defer { try? FileManager.default.removeItem(at: file) }
+            let manifest = try Data(contentsOf: file)
+            let info = Bundle.main.infoDictionary ?? [:]
+            let release = try UpdateRelease.verify(manifest, info: info)
+            defaults.set(Date(), forKey: "updates.lastCheck")
+            defaults.removeObject(forKey: "updates.lastError")
+            guard try release.isNewer(than: info) else {
+                status = "当前已是最新版本"
+                if manual { let alert = NSAlert(); alert.messageText = status; alert.runModal() }
+                return
+            }
+            try release.checkOS()
+            status = "发现 AutoHosts " + release.version
+            let alert = NSAlert()
+            alert.messageText = status
+            alert.informativeText = "从 " + source.name + " 下载并校验更新。安装时会保存当前草稿并重新打开 AutoHosts。"
+            alert.addButton(withTitle: "下载并安装"); alert.addButton(withTitle: "稍后")
+            guard alert.runModal() == .alertFirstButtonReturn else { return }
+            status = "正在下载 " + release.version + "…"
+            let zip = try await UpdateTransport.file(source.archive(release), limit: release.bytes)
+            defer { try? FileManager.default.removeItem(at: zip) }
+            let id = UUID(), target = Bundle.main.bundleURL
+            status = "正在校验并准备安装…"
+            try await Task.detached(priority: .utility) {
+                try UpdatePackage.prepare(zip: zip, manifest: manifest, id: id, app: target, info: info)
+            }.value
+            prepared = id
+            try handOff(id)
+        } catch {
+            status = error.localizedDescription
+            if manual || prepared != nil { NSAlert(error: error).runModal() }
         }
     }
 
-    func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
-                 untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
-        install = installHandler
-        DispatchQueue.main.async { self.check() }
-        return true
+    private func handOff(_ id: UUID) throws {
+        try prepareToInstall?()
+        guard let executable = Bundle.main.executableURL else { throw HostsError("找不到当前应用。") }
+        let process = Process(), signal = Pipe()
+        process.executableURL = executable
+        process.arguments = ["--finish-update", id.uuidString, String(getpid())]
+        process.standardInput = signal
+        try process.run()
+        try? signal.fileHandleForReading.close()
+        exitSignal = signal.fileHandleForWriting
+        NSApp.terminate(nil)
     }
 
-    func updater(_ updater: SPUUpdater, didAbortWithError error: Error) { install = nil }
+    func cancelledQuit() {
+        guard let exitSignal else { return }
+        try? exitSignal.close()
+        self.exitSignal = nil
+        isBusy = false
+        status = "更新已准备好，完成编辑后点“检查更新…”继续安装。"
+    }
 
-    func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
-        // The old bundle still contains the plist needed to retire a versioned daemon.
-        if let next = item.propertiesDictionary["autohosts:writer"] as? String, next != Service.machName {
-            try? WriterClient.retire()
-        }
+    func willQuit() {
+        if let exitSignal {
+            try? exitSignal.write(contentsOf: Data([1]))
+            try? exitSignal.close()
+        } else { discardPrepared() }
+    }
+
+    private func discardPrepared() {
+        if let prepared { try? FileManager.default.removeItem(at: UpdatePackage.stage(prepared, for: Bundle.main.bundleURL)) }
+        prepared = nil
     }
 }
 
@@ -144,10 +218,10 @@ struct UpdateSettingsView: View {
                     .foregroundStyle(.secondary)
                 Spacer()
                 Button("保存") { apply(check: false) }
-                Button("检查更新…") { apply(check: true) }.buttonStyle(.borderedProminent)
+                Button("检查更新…") { apply(check: true) }.buttonStyle(.borderedProminent).disabled(updates.isBusy)
             }
-            if !feedback.isEmpty || !updates.error.isEmpty {
-                Text(updates.error.isEmpty ? feedback : updates.error).font(.caption).textSelection(.enabled)
+            if !feedback.isEmpty || !updates.status.isEmpty {
+                Text(feedback.isEmpty ? updates.status : feedback).font(.caption).textSelection(.enabled)
             }
         }.padding(14)
     }

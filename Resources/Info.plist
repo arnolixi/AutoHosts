@@ -11,14 +11,8 @@
 <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
 <key>CFBundleShortVersionString</key><string>1.9.0</string>
 <key>CFBundleVersion</key><string>14</string>
-<key>SUFeedURL</key><string>https://github.com/arnolixi/AutoHosts/releases/latest/download/appcast.xml</string>
-<key>SUPublicEDKey</key><string>wnZpKDbyoDPf0sjot2FjoLv0uiyNHbvXrMz/p/6Cfew=</string>
-<key>SURequireSignedFeed</key><true/>
-<key>SUVerifyUpdateBeforeExtraction</key><true/>
-<key>SUEnableAutomaticChecks</key><false/>
-<key>SUAllowsAutomaticUpdates</key><false/>
-<key>SUScheduledCheckInterval</key><integer>86400</integer>
-<key>SUEnableSystemProfiling</key><false/>
+<key>AutoHostsUpdateKey</key><string>wnZpKDbyoDPf0sjot2FjoLv0uiyNHbvXrMz/p/6Cfew=</string>
+<key>AutoHostsReleaseCertificate</key><string>C717FB4A06437D10B4345EE4C80BA28D5EB454E6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
 <key>NSLocationUsageDescription</key><string>AutoHosts 读取已连接的 Wi-Fi 名称，用于匹配你设置的 hosts 分组。</string>
 <key>NSLocationWhenInUseUsageDescription</key><string>AutoHosts 读取已连接的 Wi-Fi 名称，用于匹配你设置的 hosts 分组。</string>

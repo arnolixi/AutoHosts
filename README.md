@@ -1,6 +1,6 @@
 # AutoHosts
 
-用 Swift、SwiftUI 和 AppKit 实现的 macOS hosts 分组管理工具。支持 macOS 14 及以上，自更新使用 Sparkle。首次从源码构建会下载并核对指定版本的 Sparkle。
+用 Swift、SwiftUI 和 AppKit 实现的 macOS hosts 分组管理工具。支持 macOS 14 及以上，使用系统框架，本地构建无需下载第三方依赖。
 
 ## 开始使用
 
@@ -62,15 +62,15 @@ HTTP 会以明文传输分组内容和登录凭据。HTTPS 默认使用 macOS �
 
 ## 应用内更新
 
-从应用菜单、菜单栏入口或“设置 → 更新”选择“检查更新…”。Sparkle 显示可用版本，下载并验证更新包，确认后重启安装。也可以开启每日自动检查。更新前会保存编辑中的草稿，等待当前系统写入与 WebDAV 同步完成后可继续安装。
+从应用菜单、菜单栏入口或“设置 → 更新”选择“检查更新…”。发现新版本后可确认下载并安装。应用先验证 Ed25519 签名清单，再核对 ZIP 的 SHA-256 及应用和写入服务的代码签名。安装时原子替换应用，如果新版启动失败会恢复上一版。也可以开启每日自动检查。更新前会保存编辑中的草稿，等待当前系统写入与 WebDAV 同步完成后可继续安装。
 
-默认更新仓库是 `arnolixi/AutoHosts`。可以填写其他公开仓库的 `owner/repo` 或 GitHub HTTPS 地址。更新源应在 Latest Release 提供签名的 `appcast.xml` 和对应通用 ZIP。官方安装包只接受内置公钥签署的更新，因此镜像可以原样分发签名文件；独立发行的 fork 需要在首次构建时配置自己的更新公钥、默认仓库和签名密钥。
+默认更新仓库是 `arnolixi/AutoHosts`。可以填写其他公开仓库的 `owner/repo` 或 GitHub HTTPS 地址。更新源应在 Latest Release 提供签名的 `update.json` 和对应通用 ZIP。官方安装包只接受内置公钥签署的更新，因此镜像可以原样分发签名文件；独立发行的 fork 需要在首次构建时配置自己的更新公钥、默认仓库、发布证书指纹和签名密钥。
 
 ## 自动发布
 
 在 `Resources/Info.plist` 中递增显示版本和构建号并推送到 `main`，Actions 会构建通用应用、签名并自动创建版本标签和 GitHub Release。也支持推送匹配的 `vX.Y.Z` 标签或手动运行发布工作流。发布先上传 ZIP 和更新清单到草稿，完成后公开。测试可在本地运行，发布流水线仅构建和发布。
 
-仓库的 Actions Secrets 包括 `AUTOHOSTS_RELEASE_P12`（Base64 编码的发布代码签名身份）、`AUTOHOSTS_P12_PASSWORD` 和 `AUTOHOSTS_UPDATE_KEY`（Sparkle Ed25519 私钥）。更新公钥位于 Info.plist 的 `SUPublicEDKey`。维护同一发行渠道时需要保留签名密钥。构建机使用临时钥匙串。
+仓库的 Actions Secrets 包括 `AUTOHOSTS_RELEASE_P12`（Base64 编码的发布代码签名身份）、`AUTOHOSTS_P12_PASSWORD` 和 `AUTOHOSTS_UPDATE_KEY`（Base64 编码的 Ed25519 种子）。更新公钥和发布证书指纹位于 Info.plist 的 `AutoHostsUpdateKey` 与 `AutoHostsReleaseCertificate`。维护同一发行渠道时需要保留签名密钥。构建机使用临时钥匙串。
 
 ## 构建与验证
 

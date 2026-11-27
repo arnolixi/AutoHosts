@@ -67,6 +67,11 @@ import Combine
         } else {
             showWindow()
         }
+        let args = CommandLine.arguments
+        if args.count == 3, args[1] == "--updated", let id = UUID(uuidString: args[2]) {
+            let folder = UpdatePackage.stage(id, for: Bundle.main.bundleURL)
+            try? Data().write(to: folder.appendingPathComponent("launched"), options: .withoutOverwriting)
+        }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         showWindow()
@@ -78,7 +83,7 @@ import Combine
         if DAVSyncController.automaticEnabled() { webDAV.schedule() }
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard !model.busy, model.savePendingText() else { return .terminateCancel }
+        guard !model.busy, model.savePendingText() else { updates.cancelledQuit(); return .terminateCancel }
         networkService?.stop()
         if syncService?.hasPendingWork == true {
             quitAfterSync = true
@@ -86,6 +91,7 @@ import Combine
         }
         return .terminateNow
     }
+    func applicationWillTerminate(_ notification: Notification) { updates.willQuit() }
     @objc func showWindow() {
         NSApp.setActivationPolicy(.regular)
         if window == nil {

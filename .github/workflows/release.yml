@@ -40,15 +40,11 @@ jobs:
           if [[ "$(gh release view "$tag" --json isDraft --jq .isDraft 2>/dev/null || true)" == false ]]; then
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
-      - name: Prepare build dependencies
-        if: steps.release.outputs.skip != 'true'
-        run: Scripts/sparkle.sh
       - name: Build and sign universal application
         if: steps.release.outputs.skip != 'true'
         env:
           RELEASE_P12: ${{ secrets.AUTOHOSTS_RELEASE_P12 }}
           P12_PASSWORD: ${{ secrets.AUTOHOSTS_P12_PASSWORD }}
-          AUTOHOSTS_SIGN_IDENTITY: AutoHosts Release Signing
           AUTOHOSTS_UNIVERSAL: '1'
         run: |
           set -euo pipefail
@@ -58,21 +54,29 @@ jobs:
           trap 'security delete-keychain "$keychain" || true; rm -rf "$keys"' EXIT
           printf %s "$RELEASE_P12" | base64 -D > "$keys/release.p12"
           /usr/bin/openssl pkcs12 -in "$keys/release.p12" -passin env:P12_PASSWORD -clcerts -nokeys -out "$keys/cert.pem"
-          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$keys/cert.pem"
+          /usr/bin/openssl x509 -in "$keys/cert.pem" -outform DER -out "$keys/cert.der"
+          sudo security add-trusted-cert -d -r trustRoot -p codeSign -k /Library/Keychains/System.keychain "$keys/cert.der"
           password=$(openssl rand -hex 24)
           security create-keychain -p "$password" "$keychain"
           security set-keychain-settings -lut 3600 "$keychain"
           security unlock-keychain -p "$password" "$keychain"
           security import "$keys/release.p12" -k "$keychain" -P "$P12_PASSWORD" -T /usr/bin/codesign
           security set-key-partition-list -S apple-tool:,apple: -s -k "$password" "$keychain" >/dev/null
-          security list-keychains -d user -s "$keychain"
+          security list-keychains -d user -s "$keychain" /Library/Keychains/System.keychain
+          export AUTOHOSTS_SIGN_IDENTITY="$(shasum -a 1 "$keys/cert.der" | cut -d' ' -f1 | tr '[:lower:]' '[:upper:]')"
+          [[ "$AUTOHOSTS_SIGN_IDENTITY" == "$(plutil -extract AutoHostsReleaseCertificate raw Resources/Info.plist)" ]]
           unset RELEASE_P12 P12_PASSWORD
           Scripts/build.sh
       - name: Package and sign update feed
         if: steps.release.outputs.skip != 'true'
         env:
           AUTOHOSTS_UPDATE_KEY: ${{ secrets.AUTOHOSTS_UPDATE_KEY }}
-        run: python3 Scripts/package-release.py
+        run: |
+          for binary in build/AutoHosts.app/Contents/MacOS/{AutoHosts,AutoHostsWriter}; do
+            lipo -verify_arch arm64 x86_64 "$binary"
+          done
+          ditto -c -k --sequesterRsrc --keepParent build/AutoHosts.app build/AutoHosts.zip
+          xcrun swift Scripts/package-release.swift
       - name: Publish completed release
         if: steps.release.outputs.skip != 'true'
         env:
@@ -87,5 +91,5 @@ jobs:
             gh release create "$TAG" --verify-tag --draft --title "AutoHosts ${TAG#v}" --generate-notes
           fi
           [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]
-          gh release upload "$TAG" build/release/*.zip build/release/appcast.xml --clobber
+          gh release upload "$TAG" build/release/*.zip build/release/update.json --clobber
           gh release edit "$TAG" --draft=false
