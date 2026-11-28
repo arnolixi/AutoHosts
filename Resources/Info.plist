@@ -9,8 +9,8 @@
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleDevelopmentRegion</key><string>zh_CN</string>
 <key>CFBundleLocalizations</key><array><string>zh-Hans</string></array>
-<key>CFBundleShortVersionString</key><string>1.9.0</string>
-<key>CFBundleVersion</key><string>14</string>
+<key>CFBundleShortVersionString</key><string>1.9.1</string>
+<key>CFBundleVersion</key><string>15</string>
 <key>AutoHostsUpdateKey</key><string>wnZpKDbyoDPf0sjot2FjoLv0uiyNHbvXrMz/p/6Cfew=</string>
 <key>AutoHostsReleaseCertificate</key><string>C717FB4A06437D10B4345EE4C80BA28D5EB454E6</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
