@@ -9,11 +9,16 @@ run_suite() {
     "$executable"
 }
 
-model=(Sources/App/{GroupSource,AppModel,WriterClient,SyncDocument}.swift)
+model=(Sources/App/{GroupSource,AppModel,WriterClient,SyncDocument,SyncedPreferences,SearchBindings,NetworkRule}.swift)
 run_suite core "${model[@]}" Tests/main.swift
 run_suite dav -parse-as-library "${model[@]}" Sources/App/{WebDAV,DAVSyncController}.swift Tests/WebDAV/main.swift
-run_suite network -parse-as-library "${model[@]}" Sources/App/{NetworkRule,OfficeNetworkMonitor,NetworkSwitchController}.swift Tests/Network/main.swift
+run_suite network -parse-as-library "${model[@]}" Sources/App/{OfficeNetworkMonitor,NetworkSwitchController}.swift Tests/Network/main.swift
 run_suite system-hosts -parse-as-library "${model[@]}" Tests/SystemHosts/main.swift
+run_suite editor -parse-as-library Sources/App/{HostsSearchIndex,HostsLineRuler,HostsDuplicates}.swift Tests/Editor/main.swift
+
+if [[ "${1:-}" == "--benchmark" ]]; then
+    run_suite performance -Osize -whole-module-optimization "${model[@]}" Tests/Performance/main.swift
+fi
 
 if [[ "${1:-}" == "--ui" ]]; then
     sources=()

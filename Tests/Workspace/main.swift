@@ -15,32 +15,6 @@ import SwiftUI
     return view.subviews.flatMap(editors)
 }
 
-private func checkLineIndex() throws {
-    var state: UInt64 = 42
-    func pick(_ n: Int) -> Int {
-        state = state &* 6364136223846793005 &+ 1
-        return Int((state >> 32) % UInt64(n))
-    }
-    let text = NSMutableString(string: "a\r\nb\n")
-    var index = HostsLineIndex()
-    index.update(text, edited: NSRange(location: 0, length: text.length), delta: text.length)
-    for _ in 0..<1500 {
-        let pos = pick(text.length + 1), len = pick(min(5, text.length - pos) + 1)
-        let inserted = ["\r", "\n", "\r\n", "", "abc", "\n\n", "\u{2028}"][pick(7)]
-        text.replaceCharacters(in: NSRange(location: pos, length: len), with: inserted)
-        let size = inserted.utf16.count
-        index.update(text, edited: NSRange(location: pos, length: size), delta: size - len)
-        var expected = [0], offset = 0
-        while offset < text.length {
-            var end = 0, content = 0
-            text.getLineStart(nil, end: &end, contentsEnd: &content, for: NSRange(location: offset, length: 0))
-            if end > content { expected.append(end) }
-            offset = end
-        }
-        guard index.starts == expected else { throw HostsError("增量行号与原文不一致") }
-    }
-}
-
 @MainActor private func key(_ view: NSTextView, code: UInt16 = 36, shift: Bool = true) {
     let event = NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: shift ? [.shift] : [],
                                  timestamp: 0, windowNumber: view.window!.windowNumber, context: nil,
@@ -83,7 +57,7 @@ private func checkLineIndex() throws {
     window.contentViewController = NSHostingController(rootView: WorkspaceView(model: model, searchShortcuts: SearchShortcutPreferences(defaults: defaults), settings: {}).defaultAppStorage(defaults))
     window.setFrame(NSRect(x: 80, y: 100, width: 800, height: 490), display: true)
     window.makeKeyAndOrderFront(nil)
-    defer { window.close() }
+    defer { window.contentViewController = nil; window.close() }
     NSApp.activate(ignoringOtherApps: true)
     settle()
 
@@ -251,8 +225,14 @@ private func checkLineIndex() throws {
 }
 
 MainActor.assumeIsolated {
+    setbuf(stdout, nil)
     NSApplication.shared.setActivationPolicy(.regular)
     NSApp.finishLaunching()
-    do { try checkLineIndex(); try checkWorkspace(); try checkSearchShortcuts() }
+    do {
+        if !CommandLine.arguments.contains("--duplicates") {
+            try checkFindBarLayout(); try checkWorkspace(); try checkSearchShortcuts()
+        }
+        try checkDuplicateHighlights()
+    }
     catch { fputs("\(error.localizedDescription)\n", stderr); exit(1) }
 }

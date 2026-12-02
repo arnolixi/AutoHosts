@@ -12,7 +12,7 @@ func digest(_ data: Data) -> String {
     SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
 }
 
-struct Rule: Codable, Equatable, Identifiable {
+struct Rule: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var domain: String
     var ip: String
@@ -37,7 +37,7 @@ struct Rule: Codable, Equatable, Identifiable {
     }
 }
 
-struct Group: Codable, Equatable, Identifiable {
+struct Group: Codable, Equatable, Identifiable, Sendable {
     var id = UUID()
     var name: String
     var rules: [Rule] = []

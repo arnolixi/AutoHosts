@@ -40,6 +40,13 @@ import Combine
     var webDAV: DAVSyncController {
         if let syncService { return syncService }
         let service = DAVSyncController(model: model)
+        service.onPreferencesImported = { [weak self] in
+            guard let self else { return }
+            self.searchShortcuts.reload()
+            self.networkService?.reloadRules()
+            self.setStatus(self.showStatus)
+            if !self.showStatus && self.window == nil && self.settingsWindow == nil { self.showWindow() }
+        }
         service.onIdle = { [weak self] in
             guard let self else { return }
             if self.quitAfterSync {
@@ -84,6 +91,7 @@ import Combine
     }
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !model.busy, model.savePendingText() else { updates.cancelledQuit(); return .terminateCancel }
+        syncService?.finishConnectionEditsIfValid()
         networkService?.stop()
         if syncService?.hasPendingWork == true {
             quitAfterSync = true
@@ -116,10 +124,15 @@ import Combine
     func windowShouldClose(_ sender: NSWindow) -> Bool {
         sender !== window || model.savePendingText()
     }
+    func windowDidResignKey(_ notification: Notification) {
+        if let editor = notification.object as? NSWindow, editor === window {
+            model.savePendingText()
+        }
+    }
     func windowWillClose(_ notification: Notification) {
         guard let closed = notification.object as? NSWindow else { return }
         if closed === window { window = nil }
-        if closed === settingsWindow { settingsWindow = nil }
+        if closed === settingsWindow { syncService?.finishConnectionEditsIfValid(); settingsWindow = nil }
         if window == nil && settingsWindow == nil {
             if showStatus {
                 NSApp.setActivationPolicy(.accessory)
@@ -173,7 +186,7 @@ import Combine
     }
     @objc func showSettings() {
         if settingsWindow == nil {
-            let content = SettingsView(delegate: self, menuBar: showStatus)
+            let content = SettingsView(delegate: self)
             let w = NSWindow(contentViewController: NSHostingController(rootView: content))
             w.title = "AutoHosts 设置"
             w.styleMask = [.titled, .closable]
@@ -216,6 +229,10 @@ import Combine
     @objc func searchAll() { showWindow(); NotificationCenter.default.post(name: .searchAllHosts, object: nil) }
     @objc func find() { showWindow(); NotificationCenter.default.post(name: .findHosts, object: nil) }
     @objc func saveDraft() { model.savePendingText() }
+    @objc func saveToSystem() {
+        guard window?.isKeyWindow == true, window?.attachedSheet == nil else { return }
+        NotificationCenter.default.post(name: .saveHostsToSystem, object: nil)
+    }
     @objc func toggle(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? UUID, let group = model.groups.first(where: { $0.id == id }) { model.toggle(group) }
     }
@@ -260,7 +277,8 @@ import Combine
         app.addItem(withTitle: "退出 AutoHosts", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         let file = submenu("文件")
         file.addItem(withTitle: "新建分组…", action: #selector(newGroup), keyEquivalent: "n").target = self
-        file.addItem(withTitle: "保存草稿", action: #selector(saveDraft), keyEquivalent: "s").target = self
+        file.addItem(withTitle: "保存到系统 Hosts", action: #selector(saveToSystem), keyEquivalent: "s").target = self
+        file.addItem(withTitle: "保存草稿", action: #selector(saveDraft), keyEquivalent: "").target = self
         file.addItem(withTitle: "关闭窗口", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         let edit = submenu("编辑")
         for (label, action, key) in [("撤销", "undo:", "z"), ("重做", "redo:", "Z"), ("剪切", "cut:", "x"),
@@ -296,24 +314,25 @@ import Combine
 
 private struct SettingsView: View {
     let delegate: AppDelegate
-    @ViewState var menuBar: Bool
+    @AppStorage("menuBar") private var menuBar = true
     @ViewState var serviceStatus = ""
+    @ViewState var serviceDot: Color = .secondary
     @ViewState private var tab = SettingsTab.general
 
-    init(delegate: AppDelegate, menuBar: Bool) {
+    init(delegate: AppDelegate) {
         self.delegate = delegate
-        _menuBar = ViewState(initialValue: menuBar)
     }
 
     private enum SettingsTab: Hashable {
-        case general, network, sync, shortcuts, updates
+        case general, network, sync, shortcuts, duplicates, updates
         var height: CGFloat {
             switch self {
-            case .general: return 140
-            case .network: return 300
-            case .sync: return 278
-            case .shortcuts: return 185
-            case .updates: return 166
+            case .general: return 226
+            case .network: return 430
+            case .sync: return 446
+            case .shortcuts: return 244
+            case .duplicates: return 280
+            case .updates: return 276
             }
         }
     }
@@ -327,50 +346,73 @@ private struct SettingsView: View {
                 .tabItem { Label("同步", systemImage: "arrow.triangle.2.circlepath") }.tag(SettingsTab.sync)
             SearchShortcutSettingsView(preferences: delegate.searchShortcuts)
                 .tabItem { Label("快捷键", systemImage: "keyboard") }.tag(SettingsTab.shortcuts)
+            HostsDuplicateSettingsPage()
+                .tabItem { Label("重复检测", systemImage: "doc.on.doc") }.tag(SettingsTab.duplicates)
             UpdateSettingsView(updates: delegate.updates)
                 .tabItem { Label("更新", systemImage: "arrow.down.circle") }.tag(SettingsTab.updates)
-        }.frame(width: 464, height: tab.height)
-        .onChange(of: tab) { _, newTab in
+        }
+        .frame(width: 500, height: tab.height)
+        .onChange(of: tab) { oldTab, newTab in
+            if oldTab == .sync { delegate.webDAV.finishConnectionEditsIfValid() }
             guard let window = delegate.settingsWindow else { return }
-            var frame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 464, height: newTab.height))
+            var frame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 500, height: newTab.height))
             frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
-            window.setFrame(frame, display: true)
+            window.setFrame(frame, display: true, animate: true)
         }
     }
 
     private var general: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("菜单栏入口").fontWeight(.medium)
-                    Text("开启后，关闭主窗口仍会在菜单栏运行。").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Toggle("在菜单栏显示 AutoHosts", isOn: $menuBar).labelsHidden().toggleStyle(.switch).controlSize(.small)
-                    .onChange(of: menuBar) { _, show in
-                        UserDefaults.standard.set(show, forKey: "menuBar")
-                        delegate.setStatus(show)
+        Form {
+            Section {
+                Toggle(isOn: $menuBar) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("菜单栏入口")
+                        Text("开启后，关闭主窗口仍会驻留菜单栏运行，方便随时切换分组。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     }
-            }
-            Divider()
-            HStack {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("系统写入服务").fontWeight(.medium)
-                    Text(serviceStatus).font(.caption).foregroundStyle(.secondary)
                 }
-                Spacer()
-                Button("系统设置…") { SMAppService.openSystemSettingsLoginItems() }.controlSize(.small)
+                .onChange(of: menuBar) { _, show in
+                    delegate.setStatus(show)
+                }
             }
-        }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            Section {
+                LabeledContent {
+                    Button("系统设置…") { SMAppService.openSystemSettingsLoginItems() }
+                        .controlSize(.small)
+                } label: {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("系统写入服务")
+                        HStack(spacing: 5) {
+                            Circle().fill(serviceDot).frame(width: 6, height: 6)
+                            Text(serviceStatus)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
         .onAppear { updateStatus() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in updateStatus() }
     }
+
     private func updateStatus() {
         switch SMAppService.daemon(plistName: Service.plist).status {
-        case .enabled: serviceStatus = "已批准 · 按需启动"
-        case .requiresApproval: serviceStatus = "等待系统批准"
-        case .notRegistered: serviceStatus = "首次应用规则时启用"
-        default: serviceStatus = "尚未就绪"
+        case .enabled:
+            serviceStatus = "已批准 · 按需启动"
+            serviceDot = .green
+        case .requiresApproval:
+            serviceStatus = "等待系统批准"
+            serviceDot = .orange
+        case .notRegistered:
+            serviceStatus = "首次应用规则时启用"
+            serviceDot = .secondary.opacity(0.6)
+        default:
+            serviceStatus = "尚未就绪"
+            serviceDot = .secondary.opacity(0.6)
         }
     }
 }

@@ -8,8 +8,9 @@ struct HostsDocument {
     let base: [Line]
     let active: [UUID: String]
     let entries: [HostSyntax.Entry]
-    var version: String { digest(original) }
-    var baseText: String { base.map(\.raw).joined() }
+    // This snapshot is immutable; UI refreshes must not hash or rebuild the file.
+    let version: String
+    let baseText: String
 
     struct Line {
         let text: String
@@ -18,10 +19,12 @@ struct HostsDocument {
     }
 
     init(_ data: Data) throws {
-        guard data.count <= Self.limit, !data.contains(0), String(data: data, encoding: .utf8) != nil else {
+        guard data.count <= Self.limit, !data.contains(0), let text = String(data: data, encoding: .utf8) else {
             throw HostsError("hosts 需要是 8 MiB 以内的 UTF-8 文本文件。")
         }
         original = data
+        version = digest(data)
+        var baseText = text
         var lines: [Line] = []
         var start = data.startIndex
         while start < data.endIndex {
@@ -51,8 +54,10 @@ struct HostsDocument {
                 active[id] = String(parts[3])
             }
             lines.removeSubrange(a...b)
+            baseText = lines.map(\.raw).joined()
         }
         base = lines
+        self.baseText = baseText
         self.active = active
         entries = lines.enumerated().compactMap { HostSyntax.entry($0.element.text, id: $0.offset) }
     }
@@ -111,17 +116,17 @@ struct HostsDocument {
         guard migrated.count == ids.count, migrated.allSatisfy(\.canMigrate) else {
             throw HostsError("只能接管完整的自定义映射行。系统基础条目受保护。")
         }
-        // Keep the address families independent; unrelated pre-existing system conflicts are preserved.
+        // Repeated hostnames are advisory in the editor. Preserve distinct addresses,
+        // while continuing to collapse identical mappings in the managed block.
         struct Key: Hashable { let host: String; let v6: Bool }
-        var mappings: [Key: [String: String]] = [:]
+        var mappings: [Key: Set<String>] = [:]
         for entry in entries where !ids.contains(entry.id) {
             for domain in entry.domains {
                 let key = Key(host: HostSyntax.key(domain), v6: entry.ip.contains(":"))
-                mappings[key, default: [:]][entry.ip] = "系统 Hosts · 第 \(entry.id + 1) 行"
+                mappings[key, default: []].insert(entry.ip)
             }
         }
         var lines: [String] = [], revisions: [String] = [], included: [Key: Set<String>] = [:]
-        var conflicts: [String] = []
         var groupIDs: Set<UUID> = []
         for group in groups {
             guard groupIDs.insert(group.id).inserted, HostSyntax.singleLine(group.name),
@@ -132,21 +137,13 @@ struct HostsDocument {
             for raw in group.rules {
                 let rule = try raw.checked()
                 let key = Key(host: HostSyntax.key(rule.domain), v6: rule.ip.contains(":"))
-                let existing = mappings[key] ?? [:]
-                let others = existing.filter { $0.key != rule.ip }.sorted { $0.key < $1.key }
-                if !others.isEmpty {
-                    let sources = others.map { "\($0.value) → \($0.key)" } + ["\(group.name) → \(rule.ip)"]
-                    conflicts.append("\(rule.domain)\n" + sources.joined(separator: "；"))
-                }
                 included[key, default: []].insert(rule.ip)
-                if existing[rule.ip] == nil {
-                    mappings[key, default: [:]][rule.ip] = group.name
+                if mappings[key, default: []].insert(rule.ip).inserted {
                     if !rule.note.isEmpty { lines.append("# note " + rule.note) }
                     lines.append("\(rule.ip)\t\(rule.domain)")
                 }
             }
         }
-        if !conflicts.isEmpty { throw HostsError("域名冲突，请修改规则或停用分组。\n\n" + conflicts.joined(separator: "\n\n")) }
         for entry in migrated {
             for host in entry.domains {
                 let key = Key(host: HostSyntax.key(host), v6: entry.ip.contains(":"))

@@ -13,13 +13,21 @@ struct SyncedGroup: Codable, Equatable, Identifiable {
 
 struct SyncDocument: Codable, Equatable {
     static let byteLimit = 16 * 1024 * 1024
-    var version = 1
+    let version: Int
     var groups: [SyncedGroup]
+    let preferences: SyncedPreferences?
+
+    init(groups: [SyncedGroup], preferences: SyncedPreferences? = nil) {
+        self.groups = groups
+        self.preferences = preferences
+        version = preferences == nil ? 1 : 2
+    }
     var hashes: [String: String] {
         Dictionary(uniqueKeysWithValues: groups.map { ($0.id.uuidString, $0.fingerprint) })
     }
     func validate() throws {
-        guard version == 1 else { throw HostsError("此配置文件的版本不受支持。") }
+        guard version == (preferences == nil ? 1 : 2) else { throw HostsError("此配置文件的版本不受支持。") }
+        try preferences?.validate()
         var ids = Set<UUID>(), names = Set<String>()
         for group in groups {
             guard ids.insert(group.id).inserted, names.insert(group.name).inserted,
@@ -45,7 +53,8 @@ struct SyncMerge {
     let document: SyncDocument
     let conflicts: [String]
 
-    init(local: SyncDocument, remote: SyncDocument, base: [String: String], prefer: ConflictSide? = nil) throws {
+    init(local: SyncDocument, remote: SyncDocument, base: [String: String],
+         previousPreferences: SyncedPreferences? = nil, prefer: ConflictSide? = nil) throws {
         try local.validate()
         try remote.validate()
         let left = Dictionary(uniqueKeysWithValues: local.groups.map { ($0.id, $0) })
@@ -75,7 +84,11 @@ struct SyncMerge {
                 merged.append(group)
             }
         }
-        document = SyncDocument(groups: merged)
+        var preferences = local.preferences ?? remote.preferences
+        if let l = local.preferences, let r = remote.preferences {
+            preferences = l.merged(with: r, base: previousPreferences ?? SyncedPreferences(), prefer: prefer, conflicts: &conflicts)
+        }
+        document = SyncDocument(groups: merged, preferences: preferences)
         self.conflicts = conflicts
     }
 }

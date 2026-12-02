@@ -1,123 +1,6 @@
 import AppKit
 import SwiftUI
 
-enum SearchCommand: String, CaseIterable {
-    case all, document
-
-    var title: String { self == .all ? "全局搜索" : "查找当前文档" }
-    var menuID: NSUserInterfaceItemIdentifier { .init("AutoHosts.search." + rawValue) }
-}
-
-struct SearchShortcut: Codable, Equatable {
-    let key: String
-    private let flags: UInt
-
-    static let modifiers: NSEvent.ModifierFlags = [.control, .option, .shift, .command]
-    var modifiers: NSEvent.ModifierFlags { NSEvent.ModifierFlags(rawValue: flags) }
-
-    init(_ key: String, _ modifiers: NSEvent.ModifierFlags) {
-        self.key = key.lowercased()
-        flags = modifiers.intersection(Self.modifiers).rawValue
-    }
-
-    private var functionNumber: Int? {
-        guard key.unicodeScalars.count == 1, let scalar = key.unicodeScalars.first else { return nil }
-        let n = Int(scalar.value) - Int(NSEvent.SpecialKey.f1.rawValue) + 1
-        return (1...20).contains(n) ? n : nil
-    }
-
-    var isValid: Bool {
-        guard flags == modifiers.intersection(Self.modifiers).rawValue else { return false }
-        if functionNumber != nil { return true }
-        guard !modifiers.intersection([.command, .control, .option]).isEmpty,
-              key == key.lowercased(), key.count == 1 else { return false }
-        if key == " " { return true }
-        return key.unicodeScalars.allSatisfy {
-            !CharacterSet.controlCharacters.contains($0) && !CharacterSet.whitespacesAndNewlines.contains($0)
-                && $0.properties.generalCategory != .privateUse
-        }
-    }
-
-    init?(event: NSEvent) {
-        let mods = event.modifierFlags.intersection(Self.modifiers)
-        let key: String?
-        if let special = event.specialKey, (NSEvent.SpecialKey.f1.rawValue...NSEvent.SpecialKey.f20.rawValue).contains(special.rawValue) {
-            key = event.charactersIgnoringModifiers
-        } else {
-            key = event.characters(byApplyingModifiers: mods.intersection(.command))
-        }
-        guard let key, key.count == 1 else { return nil }
-        self.init(key, mods)
-        if !isValid { return nil }
-    }
-
-    var label: String {
-        let symbols: [(NSEvent.ModifierFlags, String)] = [(.control, "⌃"), (.option, "⌥"), (.shift, "⇧"), (.command, "⌘")]
-        return symbols.compactMap { modifiers.contains($0.0) ? $0.1 : nil }.joined()
-            + (functionNumber.map { "F\($0)" } ?? (key == " " ? "空格" : key.uppercased()))
-    }
-
-    @MainActor func apply(to item: NSMenuItem) {
-        item.keyEquivalent = key
-        item.keyEquivalentModifierMask = modifiers
-    }
-
-    @MainActor func conflictingItem(in menu: NSMenu?) -> NSMenuItem? {
-        for item in menu?.items ?? [] {
-            if let nested = conflictingItem(in: item.submenu) { return nested }
-            guard !item.keyEquivalent.isEmpty, !SearchCommand.allCases.contains(where: { $0.menuID == item.identifier }) else { continue }
-            var mods = item.keyEquivalentModifierMask
-            if item.keyEquivalent != item.keyEquivalent.lowercased() { mods.insert(.shift) }
-            if self == SearchShortcut(item.keyEquivalent, mods) { return item }
-        }
-        return nil
-    }
-}
-
-struct SearchBindings: Codable, Equatable {
-    var all = SearchShortcut("f", [.command, .shift])
-    var document = SearchShortcut("f", .command)
-
-    subscript(_ command: SearchCommand) -> SearchShortcut {
-        get { command == .all ? all : document }
-        set { if command == .all { all = newValue } else { document = newValue } }
-    }
-}
-
-@MainActor final class SearchShortcutPreferences: ObservableObject {
-    private let defaults: UserDefaults
-    private static let key = "search.shortcuts.v1"
-    @Published private(set) var bindings: SearchBindings
-
-    init(defaults: UserDefaults = .standard) {
-        self.defaults = defaults
-        if let data = defaults.data(forKey: Self.key), let saved = try? JSONDecoder().decode(SearchBindings.self, from: data),
-           saved.all.isValid, saved.document.isValid, saved.all != saved.document {
-            bindings = saved
-        } else { bindings = SearchBindings() }
-    }
-
-    @discardableResult func assign(_ shortcut: SearchShortcut, to command: SearchCommand, in menu: NSMenu?) throws -> Bool {
-        guard shortcut.isValid else { throw HostsError("请按组合键，或使用 F1–F20。") }
-        if let item = shortcut.conflictingItem(in: menu) {
-            throw HostsError("\(shortcut.label) 已用于“\(item.title)”，请换一个组合键。")
-        }
-        let other: SearchCommand = command == .all ? .document : .all
-        var next = bindings
-        let swap = next[other] == shortcut
-        if swap { next[other] = next[command] }
-        next[command] = shortcut
-        defaults.set(try JSONEncoder().encode(next), forKey: Self.key)
-        bindings = next
-        return swap
-    }
-
-    func reset() {
-        defaults.removeObject(forKey: Self.key)
-        bindings = SearchBindings()
-    }
-}
-
 private struct ShortcutRecorder: NSViewRepresentable {
     let command: SearchCommand
     let shortcut: SearchShortcut
@@ -150,6 +33,8 @@ final class ShortcutRecordButton: NSButton {
 
     func refresh() {
         title = monitor == nil ? shortcut.label : "请按快捷键…"
+        font = monitor == nil ? .monospacedSystemFont(ofSize: 12, weight: .medium) : .systemFont(ofSize: 12)
+        contentTintColor = monitor == nil ? nil : .controlAccentColor
         toolTip = monitor == nil ? "点击录制快捷键" : "按 Esc 取消"
         setAccessibilityValue(title)
     }
@@ -216,26 +101,41 @@ struct SearchShortcutSettingsView: View {
     @ViewState private var message = ""
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            ForEach(SearchCommand.allCases, id: \.self) { command in
-                HStack {
-                    Text(command.title)
-                    Spacer()
-                    ShortcutRecorder(command: command, shortcut: preferences.bindings[command], record: { key in
-                        let swapped = try preferences.assign(key, to: command, in: NSApp.mainMenu)
-                        message = swapped ? "已交换两项搜索快捷键。" : ""
-                    }, feedback: { message = $0 })
-                    .frame(width: 120, height: 24)
+        Form {
+            Section {
+                ForEach(SearchCommand.allCases, id: \.self) { command in
+                    LabeledContent {
+                        ShortcutRecorder(command: command, shortcut: preferences.bindings[command], record: { key in
+                            let swapped = try preferences.assign(key, to: command, in: NSApp.mainMenu)
+                            message = swapped ? "已交换两项搜索快捷键。" : ""
+                        }, feedback: { message = $0 })
+                        .frame(width: 124, height: 24)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(command.title)
+                            Text(command == .all ? "检索系统 Hosts 与全部分组（含未启用草稿）" : "在当前打开的编辑器中查找文本")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
                 }
+            } header: {
+                Text("搜索快捷键")
+            } footer: {
+                HStack(alignment: .top, spacing: 8) {
+                    Text(message.isEmpty ? "点击右侧按钮录制新组合键，按 Esc 取消。两项可互换，在 AutoHosts 前台时生效。" : message)
+                        .font(.caption)
+                        .foregroundStyle(message.isEmpty || message.hasPrefix("已交换") ? Color.secondary : Color.orange)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer()
+                    Button("恢复默认") { preferences.reset(); message = "" }
+                        .controlSize(.small)
+                        .disabled(preferences.bindings == SearchBindings())
+                }
+                .padding(.top, 4)
             }
-            Divider()
-            HStack(alignment: .top) {
-                Text(message.isEmpty ? "点击录制，Esc 取消。两项可交换，在 AutoHosts 前台生效。" : message)
-                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
-                Spacer()
-                Button("恢复默认") { preferences.reset(); message = "" }
-                    .controlSize(.small).disabled(preferences.bindings == SearchBindings())
-            }
-        }.padding(14).frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
     }
 }

@@ -1,88 +1,6 @@
 import AppKit
 import SwiftUI
 
-struct HostsSearchDocument: Equatable, Sendable {
-    let groupID: UUID?
-    let name: String
-    let text: String
-}
-
-struct HostsSearchHit: Sendable {
-    let document: Int
-    let line: Int
-    let range: NSRange
-    let match: String
-    let before: String
-    let after: String
-}
-
-struct HostsJump {
-    let id = UUID()
-    let groupID: UUID?
-    let range: NSRange
-    let match: String
-}
-
-struct HostsSearchResults: Sendable {
-    let rows: [HostsSearchHit]
-    let total: Int
-
-    static func find(_ query: String, in documents: [HostsSearchDocument], limit: Int) throws -> Self {
-        guard !query.isEmpty else { return Self(rows: [], total: 0) }
-        var exact: [HostsSearchHit] = [], partial: [HostsSearchHit] = []
-        var total = 0
-        for (doc, document) in documents.enumerated() {
-            let source = document.text as NSString
-            var start = 0, line = 1
-            while start < source.length {
-                try Task.checkCancellation()
-                var end = 0, contentEnd = 0
-                source.getLineStart(nil, end: &end, contentsEnd: &contentEnd, for: NSRange(location: start, length: 0))
-                let body = NSRange(location: start, length: contentEnd - start)
-                if let (range, complete) = try match(query, source, in: body) {
-                    total += 1
-                    if (complete ? exact.count : partial.count) < limit {
-                        let a = max(start, range.location - 38), b = min(contentEnd, NSMaxRange(range) + 54)
-                        let excerpt = source.rangeOfComposedCharacterSequences(for: NSRange(location: a, length: b - a))
-                        let before = source.substring(with: NSRange(location: excerpt.location, length: range.location - excerpt.location))
-                        let after = source.substring(with: NSRange(location: NSMaxRange(range), length: NSMaxRange(excerpt) - NSMaxRange(range)))
-                        let hit = HostsSearchHit(document: doc, line: line, range: range, match: source.substring(with: range),
-                                                before: (a > start ? "…" : "") + before,
-                                                after: after + (b < contentEnd ? "…" : ""))
-                        if complete { exact.append(hit) } else { partial.append(hit) }
-                    }
-                }
-                start = end
-                line += 1
-            }
-        }
-        return Self(rows: exact + partial.prefix(limit - exact.count), total: total)
-    }
-
-    private static func domainCharacter(_ c: unichar) -> Bool {
-        (65...90).contains(c) || (97...122).contains(c) || (48...57).contains(c) || c == 46 || c == 45 || c == 95
-    }
-
-    // One result per source line. Prefer a whole hostname to a substring of an alias on the same line.
-    private static func match(_ query: String, _ source: NSString, in line: NSRange) throws -> (NSRange, Bool)? {
-        let end = NSMaxRange(line)
-        var offset = line.location, first: NSRange?
-        while offset < end {
-            try Task.checkCancellation()
-            let found = source.range(of: query, options: [.caseInsensitive, .literal],
-                                     range: NSRange(location: offset, length: end - offset))
-            guard found.location != NSNotFound, found.length > 0 else { break }
-            if first == nil { first = found }
-            offset = NSMaxRange(found)
-            let left = found.location == line.location || !domainCharacter(source.character(at: found.location - 1))
-            let right = offset == end || !domainCharacter(source.character(at: offset)) ||
-                (source.character(at: offset) == 46 && (offset + 1 == end || !domainCharacter(source.character(at: offset + 1))))
-            if left && right { return (found, true) }
-        }
-        return first.map { ($0, false) }
-    }
-}
-
 extension AppModel {
     var searchDocuments: [HostsSearchDocument] {
         var sources: [HostsSearchDocument] = []
@@ -115,50 +33,88 @@ struct HostsSearchPanel: View {
         let input = SearchInput(query: query.trimmingCharacters(in: .whitespacesAndNewlines), documents: documents, limit: limit)
         let ready = completed == input
         let rows = ready ? results.rows : []
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
                 DomainSearchField(query: $query, move: { delta in
                     selected = max(0, min(rows.count - 1, selected + delta))
                 }, submit: {
                     if rows.indices.contains(selected) { activate(rows[selected], input: input) }
                     else if !ready && !input.query.isEmpty { pendingSubmit = input.query }
                 }, close: close)
-                if ready && !input.query.isEmpty {
-                    Text("\(results.total) 行").font(.caption).foregroundStyle(.secondary)
+                if !input.query.isEmpty {
+                    if ready {
+                        Text("\(results.total) 处匹配")
+                            .font(.caption.monospacedDigit().weight(.medium))
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color.primary.opacity(0.06), in: Capsule())
+                            .fixedSize()
+                    } else {
+                        ProgressView().controlSize(.mini)
+                    }
                 }
-                Button("关闭", action: close).controlSize(.small)
+                ViewThatFits(in: .horizontal) {
+                    Text("↑↓ 选择 · ↩ 跳转")
+                        .font(.caption2)
+                        .foregroundStyle(.tertiary)
+                        .fixedSize()
+                    EmptyView()
+                }
+                Button(action: close) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.system(size: 14))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 22, height: 22)
+                }
+                .buttonStyle(.plain)
+                .help("关闭搜索（Esc）")
+                .accessibilityLabel("关闭搜索")
             }
             if !rows.isEmpty {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 1) {
+                        LazyVStack(spacing: 2) {
                             ForEach(rows.indices, id: \.self) { i in
                                 let hit = rows[i]
-                                Button { activate(hit, input: input) } label: {
-                                    HStack(spacing: 6) {
-                                        Text(input.documents[hit.document].name).fontWeight(.medium)
-                                            .lineLimit(1).truncationMode(.middle)
-                                        Text("第 \(hit.line) 行").foregroundStyle(.secondary).fixedSize()
-                                        Text("\(Text(hit.before).foregroundColor(.secondary))\(Text(hit.match).bold())\(Text(hit.after).foregroundColor(.secondary))")
-                                            .font(.system(.caption, design: .monospaced)).lineLimit(1).truncationMode(.middle)
-                                            .frame(maxWidth: .infinity, alignment: .leading)
-                                    }.font(.callout).padding(.horizontal, 6).frame(height: 25)
-                                        .contentShape(Rectangle())
-                                }.buttonStyle(.plain).id(i)
-                                    .background(i == selected ? Color.accentColor.opacity(0.14) : .clear,
-                                                in: RoundedRectangle(cornerRadius: 4))
+                                let doc = input.documents[hit.document]
+                                SearchHitRow(
+                                    documentName: doc.name,
+                                    isSystem: doc.groupID == nil,
+                                    line: hit.line,
+                                    before: hit.before,
+                                    match: hit.match,
+                                    after: hit.after,
+                                    isSelected: i == selected
+                                ) {
+                                    activate(hit, input: input)
+                                }
+                                .id(i)
                             }
                             if results.total > rows.count {
-                                Button("显示更多结果") { limit += 100 }.buttonStyle(.link)
+                                Button("显示更多结果（剩余 \(results.total - rows.count) 处）") { limit += 100 }
+                                    .buttonStyle(.link)
+                                    .font(.caption)
+                                    .padding(.vertical, 4)
                             }
                         }
-                    }.frame(height: CGFloat(min(rows.count, 5)) * 26)
+                    }
+                    .frame(height: CGFloat(min(rows.count, 5)) * 28 + (results.total > rows.count && rows.count <= 5 ? 24 : 0))
                     .onChange(of: selected) { _, value in proxy.scrollTo(value) }
                 }
-            } else if !input.query.isEmpty {
-                Text(ready ? "没有找到匹配的配置" : "搜索中…").font(.caption).foregroundStyle(.secondary)
+            } else if !input.query.isEmpty && ready {
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass").foregroundStyle(.tertiary)
+                    Text("没有找到与「\(input.query)」匹配的配置").foregroundStyle(.secondary)
+                }
+                .font(.caption)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 3)
             }
-        }.padding(.horizontal, 9).padding(.vertical, 5)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
         .onChange(of: query) { _, value in
             limit = 100
             selected = 0
@@ -187,6 +143,59 @@ struct HostsSearchPanel: View {
     private func activate(_ hit: HostsSearchHit, input: SearchInput) {
         guard completed == input else { return }
         open(input.documents[hit.document], hit)
+    }
+}
+
+private struct SearchHitRow: View {
+    let documentName: String
+    let isSystem: Bool
+    let line: Int
+    let before: String
+    let match: String
+    let after: String
+    let isSelected: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                HStack(spacing: 4) {
+                    Image(systemName: isSystem ? "doc.badge.gearshape" : "doc.text")
+                        .font(.system(size: 10))
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                    Text(documentName)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(isSelected ? 0.08 : 0.05), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                .frame(maxWidth: 150, alignment: .leading)
+                .fixedSize(horizontal: true, vertical: false)
+
+                Text("第 \(line) 行")
+                    .font(.caption.monospacedDigit())
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+
+                Text("\(Text(before).foregroundColor(.secondary))\(Text(match).bold().foregroundColor(.accentColor))\(Text(after).foregroundColor(.secondary))")
+                    .font(.system(size: 12, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .padding(.horizontal, 8)
+            .frame(height: 27)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            isSelected ? Color.accentColor.opacity(0.15) : (isHovered ? Color.primary.opacity(0.04) : .clear),
+            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+        )
+        .onHover { isHovered = $0 }
     }
 }
 

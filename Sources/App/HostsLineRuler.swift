@@ -34,6 +34,29 @@ struct HostsLineIndex {
     }
 }
 
+/// Reserve a real viewport below the native find bar rather than relying on
+/// content insets: NSTextView can scroll a match underneath an inset-only bar.
+final class HostsScrollView: NSScrollView {
+    override func tile() {
+        super.tile()
+        guard isFindBarVisible, let bar = findBarView else { return }
+        let barFrame = convert(bar.bounds, from: bar)
+        guard barFrame.height > 0 else { return }
+        func belowBar(_ frame: NSRect) -> NSRect {
+            if isFlipped {
+                let top = min(frame.maxY, max(frame.minY, barFrame.maxY))
+                return NSRect(x: frame.minX, y: top, width: frame.width, height: frame.maxY - top)
+            }
+            let top = max(frame.minY, min(frame.maxY, barFrame.minY))
+            return NSRect(x: frame.minX, y: frame.minY, width: frame.width, height: top - frame.minY)
+        }
+        // Older macOS versions may already tile the clip view below the bar.
+        // Clamping to its edge avoids reserving the same space twice.
+        contentView.frame = belowBar(contentView.frame)
+        if let scroller = verticalScroller { scroller.frame = belowBar(scroller.frame) }
+    }
+}
+
 final class HostsEditorPane: NSView {
     let scroll: NSScrollView
     let ruler: HostsLineRuler
@@ -61,10 +84,11 @@ final class HostsEditorPane: NSView {
 
 final class HostsLineRuler: NSView {
     private weak var editor: NSTextView?
-    private var width: CGFloat = 25
+    private var width: CGFloat = 31
     override var intrinsicContentSize: NSSize { NSSize(width: width, height: NSView.noIntrinsicMetric) }
     private(set) var lines = HostsLineIndex()
     private let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+    private let activeNumberFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
     override var isFlipped: Bool { true }
 
     init(scroll: NSScrollView, editor: NSTextView) {
@@ -84,16 +108,18 @@ final class HostsLineRuler: NSView {
 
     func update(_ source: NSString, edited: NSRange, delta: Int) {
         lines.update(source, edited: edited, delta: delta)
-        let width = CGFloat(max(2, String(lines.starts.count).count)) * 7 + 11
+        let width = CGFloat(max(2, String(lines.starts.count).count)) * 7.5 + 16
         if self.width != width { self.width = width; invalidateIntrinsicContentSize() }
         needsDisplay = true
     }
 
     override func draw(_ rect: NSRect) {
-        NSColor.textBackgroundColor.setFill()
+        (editor?.backgroundColor ?? .textBackgroundColor).setFill()
         rect.fill()
-        NSColor.separatorColor.setFill()
-        NSRect(x: bounds.maxX - 1, y: rect.minY, width: 0.5, height: rect.height).fill()
+        NSColor.labelColor.withAlphaComponent(0.024).setFill()
+        rect.fill()
+        NSColor.separatorColor.withAlphaComponent(0.6).setFill()
+        NSRect(x: bounds.maxX - 0.5, y: rect.minY, width: 0.5, height: rect.height).fill()
         guard let editor, let layout = editor.layoutManager,
               let container = editor.textContainer, let font = editor.font else { return }
         let origin = editor.textContainerOrigin
@@ -106,7 +132,13 @@ final class HostsLineRuler: NSView {
         let glyphs = layout.glyphRange(forBoundingRect: visible, in: container)
         let chars = layout.characterRange(forGlyphRange: glyphs, actualGlyphRange: nil)
         let length = editor.textStorage?.length ?? 0
-        let attrs: [NSAttributedString.Key: Any] = [.font: numberFont, .foregroundColor: NSColor.secondaryLabelColor]
+        let activeLine: Int? = {
+            guard editor.isEditable, editor.window?.firstResponder === editor else { return nil }
+            let sel = editor.selectedRange()
+            return sel.length == 0 ? lines.line(at: min(sel.location, length)) : nil
+        }()
+        let defaultAttrs: [NSAttributedString.Key: Any] = [.font: numberFont, .foregroundColor: NSColor.tertiaryLabelColor]
+        let activeAttrs: [NSAttributedString.Key: Any] = [.font: activeNumberFont, .foregroundColor: NSColor.labelColor]
         var i = lines.line(at: chars.location)
         while i < lines.starts.count {
             let start = lines.starts[i]
@@ -121,9 +153,10 @@ final class HostsLineRuler: NSView {
                 }
                 let height = fragment.height > 0 ? fragment.height : layout.defaultLineHeight(for: font)
                 let y = convert(NSPoint(x: 0, y: origin.y + fragment.minY + height / 2), from: editor).y
+                let attrs = i == activeLine ? activeAttrs : defaultAttrs
                 let label = String(i + 1) as NSString
                 let size = label.size(withAttributes: attrs)
-                label.draw(at: NSPoint(x: bounds.maxX - 5 - size.width, y: y - size.height / 2), withAttributes: attrs)
+                label.draw(at: NSPoint(x: bounds.maxX - 7 - size.width, y: y - size.height / 2), withAttributes: attrs)
             }
             i += 1
         }

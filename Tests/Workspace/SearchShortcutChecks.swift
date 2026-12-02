@@ -17,10 +17,12 @@ import SwiftUI
     defer { try? FileManager.default.removeItem(at: folder) }
     let hosts = folder.appendingPathComponent("hosts")
     try Data("127.0.0.1 localhost\n".utf8).write(to: hosts)
-    app.model = AppModel(storageURL: folder.appendingPathComponent("groups.json"), hosts: hosts)
+    let transaction = FileTransaction(hosts: hosts, backups: folder.appendingPathComponent("backups"))
+    app.model = AppModel(storageURL: folder.appendingPathComponent("groups.json"), hosts: hosts,
+                         writeHosts: { try transaction.apply($0) })
     app.showWindow()
     let window = app.window!
-    defer { window.delegate = nil; window.close() }
+    defer { window.delegate = nil; window.contentViewController = nil; window.close() }
     settle()
 
     func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
@@ -35,6 +37,15 @@ import SwiftUI
         key.flags = CGEventFlags(rawValue: UInt64(mods.rawValue))
         return NSApp.mainMenu!.performKeyEquivalent(with: NSEvent(cgEvent: key)!)
     }
+    try app.model.setSystemManagement(true)
+    let edited = "127.0.0.1 localhost\n192.0.2.41 shortcut.test\n"
+    app.model.editSystem(edited)
+    guard dispatch(1, .command) else { throw HostsError("⌘S 没有触发系统保存") }
+    settle()
+    guard try Data(contentsOf: hosts) == Data(edited.utf8), app.model.systemDraft == nil else {
+        throw HostsError("⌘S 未写入测试系统 hosts")
+    }
+    print("✓ 通过文件菜单快捷键 ⌘S 保存系统 hosts")
     guard dispatch(3, [.command,.shift]) else { throw HostsError("默认 ⇧⌘F 没有触发菜单") }
     settle()
     guard descendants(window.contentView!).contains(where: { $0 is NSSearchField }) else { throw HostsError("默认快捷键未打开全局搜索") }
@@ -43,7 +54,7 @@ import SwiftUI
         .frame(width: 440, height: 155)))
     panel.isReleasedWhenClosed = false
     panel.makeKeyAndOrderFront(nil)
-    defer { panel.close() }
+    defer { panel.contentViewController = nil; panel.close() }
     settle()
     guard panel.isKeyWindow else {
         throw HostsError("快捷键录制测试需要前台窗口。请解锁 Mac 并让测试窗口保持在前台，再运行 Scripts/test.sh --ui。")

@@ -74,7 +74,9 @@ jobs:
           AUTOHOSTS_UPDATE_KEY: ${{ secrets.AUTOHOSTS_UPDATE_KEY }}
         run: |
           for binary in build/AutoHosts.app/Contents/MacOS/{AutoHosts,AutoHostsWriter}; do
-            lipo "$binary" -verify_arch arm64 x86_64
+            for arch in arm64 x86_64; do
+              lipo "$binary" -verify_arch "$arch"
+            done
           done
           ditto -c -k --sequesterRsrc --keepParent build/AutoHosts.app build/AutoHosts.zip
           xcrun swift Scripts/package-release.swift
@@ -89,7 +91,12 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" >/dev/null
           fi
           if ! gh release view "$TAG" >/dev/null 2>&1; then
-            gh release create "$TAG" --verify-tag --draft --title "AutoHosts ${TAG#v}" --generate-notes
+            notes="Releases/${TAG#v}.md"
+            if [[ -f "$notes" ]]; then
+              gh release create "$TAG" --verify-tag --draft --title "AutoHosts ${TAG#v}" --notes-file "$notes"
+            else
+              gh release create "$TAG" --verify-tag --draft --title "AutoHosts ${TAG#v}" --generate-notes
+            fi
           fi
           [[ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" == true ]]
           gh release upload "$TAG" build/release/*.zip build/release/update.json --clobber

@@ -205,25 +205,67 @@ struct UpdateSettingsView: View {
         _automatic = ViewState(initialValue: updates.automatic)
     }
 
+    private var currentVersion: String {
+        let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "—"
+        if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, !build.isEmpty {
+            return "\(short) (\(build))"
+        }
+        return short
+    }
+
+    private var hasUnsavedChanges: Bool {
+        repository.trimmingCharacters(in: .whitespacesAndNewlines) != updates.source.name || automatic != updates.automatic
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack {
-                Text("更新仓库")
-                TextField(UpdateRepository.official, text: $repository)
-                Button("恢复默认") { repository = UpdateRepository.official }
+        Form {
+            Section {
+                HStack(spacing: 10) {
+                    Image(nsImage: NSApp.applicationIconImage)
+                        .resizable()
+                        .frame(width: 36, height: 36)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("AutoHosts")
+                            .fontWeight(.semibold)
+                        Text("当前版本 " + currentVersion)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if updates.isBusy {
+                        ProgressView().controlSize(.small)
+                    }
+                    Button("检查更新…") { apply(check: true) }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(updates.isBusy)
+                }
+                if !feedback.isEmpty || !updates.status.isEmpty {
+                    Text(feedback.isEmpty ? updates.status : feedback)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                }
             }
-            Toggle("每天自动检查更新", isOn: $automatic)
-            HStack {
-                Text("当前版本 " + (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? ""))
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("保存") { apply(check: false) }
-                Button("检查更新…") { apply(check: true) }.buttonStyle(.borderedProminent).disabled(updates.isBusy)
+
+            Section("更新源设置") {
+                Toggle("每天自动检查更新", isOn: $automatic)
+                LabeledContent("更新仓库") {
+                    HStack(spacing: 6) {
+                        TextField(UpdateRepository.official, text: $repository)
+                            .labelsHidden()
+                        if repository != UpdateRepository.official {
+                            Button("默认") { repository = UpdateRepository.official }
+                                .controlSize(.small)
+                        }
+                        Button("保存") { apply(check: false) }
+                            .controlSize(.small)
+                            .disabled(!hasUnsavedChanges || updates.isBusy)
+                    }
+                }
             }
-            if !feedback.isEmpty || !updates.status.isEmpty {
-                Text(feedback.isEmpty ? updates.status : feedback).font(.caption).textSelection(.enabled)
-            }
-        }.padding(14)
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
     }
 
     private func apply(check: Bool) {

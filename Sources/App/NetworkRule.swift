@@ -42,6 +42,7 @@ struct NetworkRule: Codable, Equatable, Identifiable {
 }
 
 struct NetworkPreferences: Codable {
+    static let defaultsKey = "networkSwitch.rules.v1"
     var enabled = false
     var rules: [NetworkRule] = []
 }

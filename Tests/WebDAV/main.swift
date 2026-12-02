@@ -141,6 +141,21 @@ private final class FixtureDAV: URLProtocol {
             config.protocolClasses = [FixtureDAV.self]
             return DAVClient(settings: settings, password: password, configuration: config)
         }
+        do {
+            let editing = DAVSyncController(model: a, defaults: da) { client($0) }
+            try editing.editConnection(DAVConnectionDraft(address: "http:/", username: "", automatic: true))
+            editing.finishConnectionEditsIfValid()
+            let reopened = DAVSyncController(model: a, defaults: da) { client($0) }
+            try require(editing.failed && reopened.connectionForm.address == "http:/" && reopened.settings == nil,
+                        "未完成的连接配置没有保留或提前生效")
+            try reopened.editConnection(DAVConnectionDraft(address: endpoint, username: "", automatic: false))
+            try reopened.finishConnectionEdits()
+            let saved = DAVSyncController(model: a, defaults: da) { client($0) }
+            try require(saved.connectionDraft == nil && saved.settings == reopened.settings && saved.settings != nil,
+                        "有效连接配置未自动保存")
+            try saved.disconnect()
+            print("✓ WebDAV 连接草稿重启恢复和离开设置时保存")
+        }
         let sa = DAVSyncController(model: a, defaults: da) { client($0) }
         let sb = DAVSyncController(model: b, defaults: db) { client($0) }
         for sync in [sa, sb] { try sync.configure(address: endpoint, username: "dav-fixture", password: "", automatic: false) }
@@ -256,6 +271,42 @@ private final class FixtureDAV: URLProtocol {
         try await Task.sleep(nanoseconds: 3_000_000_000)
         let automatic = try await api.fetch()!
         try require(automatic.document.groups.first(where: { $0.id == x.id })?.text == "::1 autosave.test", "自动同步未触发")
+        try require(automatic.document.version == 1 && automatic.document.preferences == nil, "默认分组同步需要兼容旧版")
+        sa.setIncludePreferences(true)
+        da.set(false, forKey: "menuBar")
+        let rule = NetworkRule(condition: .wifi, value: "Office", groups: [x.id])
+        da.set(try JSONEncoder().encode(NetworkPreferences(enabled: true, rules: [rule])), forKey: NetworkPreferences.defaultsKey)
+        await sa.synchronize()
+        await sb.synchronize()
+        try require(!sb.failed && db.object(forKey: "menuBar") == nil, "未开启设置同步的设备被改写")
+        sb.setIncludePreferences(true)
+        db.set(false, forKey: "workspaceShowsSidebar")
+        await sb.synchronize()
+        await sa.synchronize()
+        let savedPreferences = try SyncedPreferences.read(db)
+        let localNetwork = try JSONDecoder().decode(NetworkPreferences.self, from: db.data(forKey: NetworkPreferences.defaultsKey)!)
+        try require(!sa.failed && !sb.failed && !localNetwork.enabled && localNetwork.rules == [rule]
+                    && !savedPreferences.menuBar && !savedPreferences.sidebar && SyncedPreferences.read(da) == savedPreferences,
+                    "设置合并、跨设备恢复或设备级网络开关错误")
+        var aKeys = SearchBindings(), bKeys = SearchBindings()
+        aKeys.all = SearchShortcut("j", [.command, .shift])
+        bKeys.all = SearchShortcut("k", [.command, .shift])
+        da.set(try JSONEncoder().encode(aKeys), forKey: SearchBindings.defaultsKey)
+        db.set(try JSONEncoder().encode(bKeys), forKey: SearchBindings.defaultsKey)
+        await sa.synchronize()
+        await sb.synchronize()
+        try require(sb.conflict?.names == ["搜索快捷键"], "设置冲突未提示")
+        await sb.synchronize(prefer: .remote)
+        try require(!sb.failed && SyncedPreferences.read(db).shortcuts == aKeys, "设置冲突处理失败")
+        db.set(true, forKey: "workspaceShowsSidebar")
+        try await Task.sleep(nanoseconds: 2_500_000_000)
+        let settingsUpload = try await api.fetch()!
+        try require(settingsUpload.document.version == 2 && settingsUpload.document.preferences?.sidebar == true, "仅修改设置未触发自动同步")
+        sa.setIncludePreferences(false)
+        await sa.synchronize()
+        let preserved = try await api.fetch()!
+        try require(preserved.document.preferences == settingsUpload.document.preferences, "关闭设置同步后丢失远端设置")
+        print("✓ 设置同步兼容旧文件、保留本机网络开关、独立合并、冲突选择和单独改设置自动上传")
         try FileManager.default.removeItem(at: dir.appendingPathComponent("a.json"))
         await sa.synchronize()
         try require(!sa.failed && a.groups.count == 2, "本机文件丢失被误认为删除所有远端分组")

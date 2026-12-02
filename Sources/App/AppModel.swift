@@ -3,13 +3,17 @@ import SwiftUI
 import ServiceManagement
 
 @MainActor final class AppModel: ObservableObject {
-    @Published private(set) var store = EditorLibrary()
+    @Published private(set) var store = EditorLibrary() {
+        didSet { draftRevisions.removeAll(keepingCapacity: true) }
+    }
+    private var draftRevisions: [UUID: (group: Group, revision: String?)] = [:]
     @Published private(set) var pendingSystemDraft: SystemHostsDraft?
     var systemDraft: SystemHostsDraft? { pendingSystemDraft ?? store.system.draft }
     @Published private(set) var pendingText: [UUID: String] = [:]
     @Published private(set) var syntaxIssues: [UUID: String] = [:]
     var onConfigurationChange: (() -> Void)?
     private var autosave: Task<Void, Never>?
+    private var saveDeadline: ContinuousClock.Instant?
     private var library: Library { store.library }
     @Published private(set) var document: HostsDocument?
     @Published private(set) var busy = false
@@ -25,11 +29,23 @@ import ServiceManagement
     var hasSavedConfiguration: Bool { libraryVersion != nil }
     var selected: Group? { groups.first { $0.id == selection } }
     var active: [UUID: String] { document?.active ?? [:] }
-    var hasDraft: Bool {
-        groups.contains { group in
-            guard let revision = active[group.id] else { return false }
-            return pendingText[group.id] != nil || syntaxIssues[group.id] != nil || (try? group.revision()) != revision
+    // Other groups keep their applied revision when saving the current document.
+    func appliedPeers(excluding id: UUID?) -> [Group] {
+        groups.compactMap { group in
+            guard group.id != id, let revision = active[group.id] else { return nil }
+            return library.revisions[revision]
         }
+    }
+    func hasUnappliedDraft(_ group: Group) -> Bool {
+        guard let revision = active[group.id] else { return false }
+        if pendingText[group.id] != nil || syntaxIssues[group.id] != nil { return true }
+        if draftRevisions[group.id]?.group != group {
+            draftRevisions[group.id] = (group, try? group.revision())
+        }
+        return draftRevisions[group.id]?.revision != revision
+    }
+    var hasDraft: Bool {
+        groups.contains(where: hasUnappliedDraft)
     }
 
     init(storageURL: URL? = nil, hosts: URL = Service.hosts,
@@ -126,7 +142,7 @@ import ServiceManagement
     }
 
     func checkSyncImport(_ incoming: SyncDocument, expected: SyncDocument) throws {
-        guard try syncSnapshot() == expected else { throw HostsError("同步期间本机草稿已更改，请重新同步。") }
+        guard try syncSnapshot().groups == expected.groups else { throw HostsError("同步期间本机草稿已更改，请重新同步。") }
         let retained = Set(incoming.groups.map(\.id))
         if let missing = groups.first(where: { active[$0.id] != nil && !retained.contains($0.id) }) {
             throw HostsError("远端已删除本机启用中的「\(missing.name)」。请先停用该分组，再同步删除。")
@@ -136,7 +152,7 @@ import ServiceManagement
     func importSync(_ incoming: SyncDocument, expected: SyncDocument) throws {
         try incoming.validate()
         try checkSyncImport(incoming, expected: expected)
-        guard incoming != expected else { return }
+        guard incoming.groups != expected.groups else { return }
         let previous = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
         var next = library, sources: [String: String] = [:], issues: [UUID: String] = [:]
         next.groups = incoming.groups.map { item in
@@ -220,9 +236,18 @@ import ServiceManagement
     }
 
     private func scheduleSave() {
+        let now = ContinuousClock.now
+        let deadline = saveDeadline ?? now.advanced(by: .seconds(5))
+        saveDeadline = deadline
+        // Checkpoint during continuous typing as well as after a short pause.
+        if now >= deadline {
+            savePendingText()
+            return
+        }
         autosave?.cancel()
         autosave = Task { [weak self] in
-            do { try await Task.sleep(nanoseconds: 350_000_000) } catch { return }
+            do { try await Task.sleep(until: min(deadline, now.advanced(by: .milliseconds(350))), clock: .continuous) }
+            catch { return }
             self?.savePendingText()
         }
     }
@@ -235,6 +260,7 @@ import ServiceManagement
     private func flushText() throws {
         autosave?.cancel()
         autosave = nil
+        saveDeadline = nil
         guard !pendingText.isEmpty || pendingSystemDraft != nil else { return }
         var next = library, sources = store.sources, issues = syntaxIssues
         for (id, text) in pendingText {
@@ -329,6 +355,22 @@ import ServiceManagement
             let current = try self.appliedGroups()
             let target = try current.map { try self.checkedDraft($0) }
             try await self.apply(target)
+        }
+    }
+    func saveGroupToSystem(_ id: UUID, enableIfNeeded: Bool = false) async throws {
+        guard !busy else { throw HostsError("正在应用配置，请稍候。") }
+        try flushText()
+        guard let group = groups.first(where: { $0.id == id }) else { throw HostsError("分组已删除。") }
+        guard active[id] != nil || enableIfNeeded else { throw HostsError("请先确认启用此分组。") }
+        let target = try appliedGroups(excluding: id) + [checkedDraft(group)]
+        busy = true
+        defer { busy = false }
+        do {
+            try await apply(target)
+            problem = nil
+        } catch {
+            if let current = try? HostsDocument(Data(contentsOf: hosts)) { try? adopt(current) }
+            throw error
         }
     }
     func migrate(_ ids: Set<Int>, name: String, version: String) {

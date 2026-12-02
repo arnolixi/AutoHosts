@@ -3,7 +3,6 @@ import Combine
 import CoreLocation
 
 @MainActor final class NetworkSwitchController: ObservableObject {
-    private static let configKey = "networkSwitch.rules.v1"
     private static let handledKey = "networkSwitch.handled.v1"
     private let model: AppModel
     private let defaults: UserDefaults
@@ -26,20 +25,29 @@ import CoreLocation
     @Published private(set) var failed = false
 
     static func enabled(in defaults: UserDefaults = .standard) -> Bool {
-        defaults.data(forKey: configKey).flatMap { try? JSONDecoder().decode(NetworkPreferences.self, from: $0) }?.enabled == true
+        defaults.data(forKey: NetworkPreferences.defaultsKey).flatMap { try? JSONDecoder().decode(NetworkPreferences.self, from: $0) }?.enabled == true
     }
 
     init(model: AppModel, defaults: UserDefaults = .standard, monitor: OfficeNetworkMonitoring, resumeMenu: Bool = false) {
         self.model = model
         self.defaults = defaults
         self.monitor = monitor
-        preferences = defaults.data(forKey: Self.configKey).flatMap { try? JSONDecoder().decode(NetworkPreferences.self, from: $0) } ?? NetworkPreferences()
+        preferences = defaults.data(forKey: NetworkPreferences.defaultsKey).flatMap { try? JSONDecoder().decode(NetworkPreferences.self, from: $0) } ?? NetworkPreferences()
         if resumeMenu { lastAttempt = defaults.string(forKey: Self.handledKey) }
         monitor.changed = { [weak self] in self?.schedule() }
         busyObserver = model.$busy.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] busy in
             guard !busy, let self, self.queued else { return }
             Task { await self.drain() }
         }
+    }
+
+    func reloadRules() {
+        guard let data = defaults.data(forKey: NetworkPreferences.defaultsKey),
+              let saved = try? JSONDecoder().decode(NetworkPreferences.self, from: data),
+              saved.rules != preferences.rules else { return }
+        preferences = saved
+        forgetAttempt()
+        updateObservation()
     }
 
     func start() { updateObservation() }
@@ -78,7 +86,7 @@ import CoreLocation
     }
 
     private func save(_ next: NetworkPreferences) throws {
-        defaults.set(try JSONEncoder().encode(next), forKey: Self.configKey)
+        defaults.set(try JSONEncoder().encode(next), forKey: NetworkPreferences.defaultsKey)
         preferences = next
         forgetAttempt()
         updateObservation()

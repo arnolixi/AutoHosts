@@ -25,6 +25,9 @@ struct EditorLibrary: Codable {
 
     init(from decoder: Decoder) throws {
         library = try Library(from: decoder)
+        guard Set(library.groups.map(\.id)).count == library.groups.count else {
+            throw HostsError("本地分组包含重复标识，请恢复有效的分组文件。")
+        }
         let container = try decoder.container(keyedBy: Keys.self)
         system = try container.decodeIfPresent(SystemHostsManagement.self, forKey: .system) ?? SystemHostsManagement()
         sources = try container.decodeIfPresent([String: String].self, forKey: .sources) ?? [:]

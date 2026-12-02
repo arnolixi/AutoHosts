@@ -32,6 +32,43 @@ func applying(_ doc: HostsDocument, _ groups: [Group], _ lines: Set<Int> = []) t
 let a = Group(name: "公共服务", rules: [rule()])
 let baseline = "# existing\r\n127.0.0.1 localhost\r\n\n"
 let tests: [(String, () throws -> Void)] = [
+    ("损坏的本地重复分组被拒绝且不会覆盖原文件", {
+        try MainActor.assumeIsolated {
+            try fixture(baseline) { tx in
+                let url = tx.hosts.deletingLastPathComponent().appendingPathComponent("groups.json")
+                let bytes = try JSONEncoder().encode(EditorLibrary(library: Library(groups: [a, a])))
+                try bytes.write(to: url)
+                let model = AppModel(storageURL: url, hosts: tx.hosts)
+                try check(model.problem?.contains("重复标识") == true, "重复标识应显示可恢复错误")
+                try rejected { try model.saveGroup(Group(name: "new")) }
+                try check(try Data(contentsOf: url) == bytes, "损坏的文件不应被新空库覆盖")
+            }
+        }
+    }),
+    ("草稿状态缓存在编辑、保存、重命名和外部重载后保持准确", {
+        try MainActor.assumeIsolated {
+            try fixture(baseline) { tx in
+                let url = tx.hosts.deletingLastPathComponent().appendingPathComponent("groups.json")
+                let library = EditorLibrary(library: Library(groups: [a], revisions: [try a.revision(): a]))
+                try JSONEncoder().encode(library).write(to: url)
+                _ = try tx.apply(ApplyRequest(expected: digest(tx.read()), groups: [a]))
+                let model = AppModel(storageURL: url, hosts: tx.hosts)
+                try check(!model.hasDraft && !model.hasDraft, "已生效分组不应显示草稿")
+                model.edit("192.0.2.99 api.example.test\n", in: a.id)
+                try check(model.hasDraft, "待保存编辑应立即标记")
+                try check(model.savePendingText() && model.hasDraft, "保存后仍应待应用")
+                model.edit("# comment\n192.0.2.12 api.example.test\n", in: a.id)
+                try check(model.savePendingText() && !model.hasDraft, "恢复生效内容应清除标记")
+                var renamed = a
+                renamed.name = "renamed"
+                try model.saveGroup(renamed)
+                try check(model.hasDraft, "名称也是分组版本的一部分")
+                try JSONEncoder().encode(library).write(to: url)
+                model.reload()
+                try check(!model.hasDraft, "外部重载必须使缓存失效")
+            }
+        }
+    }),
     ("旧分组以原文打开，格式编辑保留生效版本", {
         let legacy = Library(groups: [a], revisions: [try a.revision(): a])
         let editor = try JSONDecoder().decode(EditorLibrary.self, from: JSONEncoder().encode(legacy))
@@ -112,13 +149,22 @@ let tests: [(String, () throws -> Void)] = [
         let result = String(decoding: try applying(doc(""), [group]), as: UTF8.self)
         try check(result.contains("# note 开发 env\n127.0.0.1\ttest.example\n"), "备注混入了解析行")
     }),
-    ("同族冲突标出域名和来源", {
+    ("同族重复允许应用且保留全部不同地址", {
         let b = Group(name: "项目 A", rules: [rule("API.EXAMPLE.TEST.", "192.0.2.99")])
-        do { _ = try applying(doc(""), [a,b]); throw Failure("应触发冲突") }
-        catch let e as HostsError {
-            for part in ["公共服务", "项目 A", "192.0.2.99", "192.0.2.12"] { try check(e.message.contains(part), part) }
+        for groups in [[a, b], [Group(name: "同组重复", rules: a.rules + b.rules + a.rules)]] {
+            let out = try applying(doc(""), groups)
+            let text = String(decoding: out, as: UTF8.self)
+            try check(text.contains("192.0.2.99\tAPI.EXAMPLE.TEST.") && text.contains("192.0.2.12\tapi.example.test"), "不同地址被丢弃")
+            try check(text.components(separatedBy: "192.0.2.12\t").count == 2, "相同映射未去重")
+            try check(try HostsDocument(out).active.count == groups.count, "重复使分组启用失败")
         }
-        try rejected("系统 Hosts") { _ = try applying(doc("192.0.2.99 api.example.test"), [a]) }
+        try fixture("192.0.2.99 api.example.test\n") { tx in
+            let before = try tx.read()
+            let out = try tx.apply(ApplyRequest(expected: digest(before), groups: [a, b]))
+            let text = String(decoding: out, as: UTF8.self)
+            try check(text.contains("192.0.2.99 api.example.test\n") && text.contains("192.0.2.12\tapi.example.test"), "与系统条目重复不应阻止写入")
+            try check(try tx.restore(expected: digest(out)) == before, "包含重复映射的写入仍需支持完整恢复")
+        }
     }),
     ("接管整行别名，保护基础条目", {
         let d = try doc("# 原有信息\n127.0.0.1 localhost\n192.0.2.2 first second # 说明\n")
