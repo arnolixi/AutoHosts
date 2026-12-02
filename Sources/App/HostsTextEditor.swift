@@ -2,11 +2,6 @@ import AppKit
 import SwiftUI
 
 private final class PlainHostsView: NSTextView {
-    static let readOnlyBackground = NSColor(name: nil) { appearance in
-        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        return dark ? NSColor(white: 0.135, alpha: 1) : NSColor(white: 0.973, alpha: 1)
-    }
-
     var acceptsFind = true
     var focusWhenAttached = false
     var scrollToTopWhenAttached = true
@@ -36,26 +31,32 @@ private final class PlainHostsView: NSTextView {
         let sel = selectedRange()
         guard sel.length == 0, let layout = layoutManager, let storage = textStorage else { return }
         let origin = textContainerOrigin
-        let bandRect: NSRect
+        let baseHeight = font.map { layout.defaultLineHeight(for: $0) } ?? 16
+        let fragMinY: CGFloat
+        let glyphHeight: CGFloat
         if storage.length == 0 {
-            let h = font.map { layout.defaultLineHeight(for: $0) } ?? 17
-            bandRect = NSRect(x: 0, y: origin.y, width: bounds.width, height: h)
+            fragMinY = 0
+            glyphHeight = baseHeight
         } else if sel.location >= storage.length {
             let extra = layout.extraLineFragmentRect
             if extra.height > 0 {
-                bandRect = NSRect(x: 0, y: origin.y + extra.minY, width: bounds.width, height: extra.height)
+                fragMinY = extra.minY
+                glyphHeight = min(extra.height, baseHeight)
             } else {
                 let glyph = layout.glyphIndexForCharacter(at: storage.length - 1)
                 let frag = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-                bandRect = NSRect(x: 0, y: origin.y + frag.minY, width: bounds.width, height: frag.height)
+                fragMinY = frag.minY
+                glyphHeight = frag.height > baseHeight ? frag.height - HostsSyntaxTheme.lineSpacing : frag.height
             }
         } else {
             let glyph = layout.glyphIndexForCharacter(at: sel.location)
             let frag = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-            bandRect = NSRect(x: 0, y: origin.y + frag.minY, width: bounds.width, height: frag.height)
+            fragMinY = frag.minY
+            glyphHeight = frag.height > baseHeight ? frag.height - HostsSyntaxTheme.lineSpacing : frag.height
         }
+        let bandRect = NSRect(x: 0, y: origin.y + fragMinY - 2, width: bounds.width, height: glyphHeight + 4)
         if bandRect.intersects(rect) {
-            NSColor.labelColor.withAlphaComponent(0.032).setFill()
+            NSColor.labelColor.withAlphaComponent(0.04).setFill()
             bandRect.intersection(rect).fill()
         }
     }
@@ -248,8 +249,9 @@ struct HostsTextEditor: NSViewRepresentable {
                 let space = source.rangeOfCharacter(from: .whitespacesAndNewlines, range: rest)
                 let firstToken = NSRange(location: rest.location, length: space.location == NSNotFound ? rest.length : space.location - rest.location)
                 if firstToken.length <= 45, HostSyntax.address(source.substring(with: firstToken)) != nil {
-                    tokens.append((firstToken, [.foregroundColor: NSColor.systemIndigo]))
+                    tokens.append((firstToken, [.foregroundColor: HostsSyntaxTheme.ipAddress]))
                     var scan = NSMaxRange(firstToken)
+                    var hostIndex = 0
                     while scan < end {
                         let tail = NSRange(location: scan, length: end - scan)
                         let hostStart = source.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted, range: tail)
@@ -259,16 +261,24 @@ struct HostsTextEditor: NSViewRepresentable {
                         let hostRange = NSRange(location: hostStart.location,
                                                 length: hostEnd.location == NSNotFound ? hostTail.length : hostEnd.location - hostStart.location)
                         let key = HostSyntax.key(source.substring(with: hostRange))
-                        var attributes: [NSAttributedString.Key: Any] = [:]
-                        if HostSyntax.protected.contains(key) { attributes[.foregroundColor] = NSColor.systemTeal }
-                        if !attributes.isEmpty { tokens.append((hostRange, attributes)) }
+                        if HostSyntax.protected.contains(key) {
+                            tokens.append((hostRange, [.foregroundColor: HostsSyntaxTheme.protectedHost]))
+                        } else if hostIndex > 0 {
+                            tokens.append((hostRange, [.foregroundColor: HostsSyntaxTheme.aliasHost]))
+                        }
+                        hostIndex += 1
                         scan = NSMaxRange(hostRange)
                     }
                 }
             }
             if end < NSMaxRange(line) {
-                tokens.append((NSRange(location: end, length: NSMaxRange(line) - end), [.foregroundColor: NSColor.secondaryLabelColor]))
+                tokens.append((NSRange(location: end, length: NSMaxRange(line) - end), [.foregroundColor: HostsSyntaxTheme.comment]))
             }
+        }
+
+        nonisolated func layoutManager(_ layoutManager: NSLayoutManager, lineSpacingAfterGlyphAt glyphIndex: Int,
+                                       withProposedLineFragmentRect rect: NSRect) -> CGFloat {
+            HostsSyntaxTheme.lineSpacing
         }
 
         func layoutManager(_ layoutManager: NSLayoutManager, shouldUseTemporaryAttributes attrs: [NSAttributedString.Key: Any],
@@ -357,8 +367,8 @@ struct HostsTextEditor: NSViewRepresentable {
         editor.font = .monospacedSystemFont(ofSize: 13, weight: .regular)
         editor.textColor = .textColor
         let canEdit = editable && isCurrent
-        editor.backgroundColor = canEdit ? .textBackgroundColor : PlainHostsView.readOnlyBackground
-        editor.textContainerInset = NSSize(width: 8, height: 8)
+        editor.backgroundColor = canEdit ? .textBackgroundColor : HostsSyntaxTheme.readOnlyBackground
+        editor.textContainerInset = NSSize(width: 12, height: 10)
         editor.isVerticallyResizable = true
         editor.isHorizontallyResizable = false
         editor.autoresizingMask = [.width]
@@ -394,7 +404,7 @@ struct HostsTextEditor: NSViewRepresentable {
         let canEdit = editable && isCurrent
         editor.isEditable = canEdit
         editor.placeholder = placeholder
-        let targetBg = canEdit ? NSColor.textBackgroundColor : PlainHostsView.readOnlyBackground
+        let targetBg = canEdit ? NSColor.textBackgroundColor : HostsSyntaxTheme.readOnlyBackground
         if editor.backgroundColor != targetBg {
             editor.backgroundColor = targetBg
             pane.ruler.needsDisplay = true

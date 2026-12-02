@@ -69,7 +69,7 @@ struct EditorView: View {
                         ForEach(entries) { e in
                             HStack(alignment: .firstTextBaseline, spacing: 10) {
                                 Text(e.ip)
-                                    .foregroundStyle(.indigo)
+                                    .foregroundStyle(Color(nsColor: HostsSyntaxTheme.ipAddress))
                                     .frame(minWidth: 108, alignment: .leading)
                                 Text(e.domains.joined(separator: "  "))
                                     .foregroundStyle(.primary)

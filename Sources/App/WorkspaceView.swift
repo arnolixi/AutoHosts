@@ -71,7 +71,7 @@ struct WorkspaceView: View {
         let hasDraft = model.hasDraft
         HSplitView {
             if showsSidebar {
-                sidebar.frame(minWidth: 168, idealWidth: 204, maxWidth: 252)
+                sidebar.frame(minWidth: 176, idealWidth: 212, maxWidth: 260)
             }
             detail(hasDraft: hasDraft).frame(minWidth: 300, maxWidth: .infinity, maxHeight: .infinity)
         }
@@ -84,7 +84,7 @@ struct WorkspaceView: View {
             ToolbarItem(placement: .principal) {
                 Menu {
                     Button { select(nil) } label: {
-                        Label(model.selection == nil && !showsSource ? "✓ 系统 Hosts" : "系统 Hosts", systemImage: "doc.badge.gearshape")
+                        Label(model.selection == nil && !showsSource ? "✓ 系统 Hosts" : "系统 Hosts", systemImage: "server.rack")
                     }
                     if !model.groups.isEmpty { Divider() }
                     ForEach(model.groups) { group in
@@ -92,23 +92,31 @@ struct WorkspaceView: View {
                             let current = !showsSource && model.selection == group.id
                             let enabled = model.active[group.id] != nil
                             Label((current ? "✓ " : "") + group.name + (enabled ? "（已启用）" : ""),
-                                  systemImage: enabled ? "doc.text.fill" : "doc.text")
+                                  systemImage: enabled ? "checkmark.circle.fill" : "circle")
                         }
                     }
                 } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: titleSymbol)
-                            .font(.subheadline)
-                            .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        if let group = model.selected, !showsSource {
+                            Circle()
+                                .fill(model.active[group.id] != nil ? Color.green : Color.secondary.opacity(0.45))
+                                .frame(width: 6.5, height: 6.5)
+                        } else {
+                            Image(systemName: showsSource ? "doc.plaintext" : "server.rack")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
                         Text(title)
-                            .font(.headline)
+                            .font(.system(size: 13, weight: .semibold))
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.tertiary)
+                        Image(systemName: "chevron.up.chevron.down")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: 210)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .frame(maxWidth: 230)
                 }
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
@@ -179,7 +187,11 @@ struct WorkspaceView: View {
                     Button("恢复上次写入…") { confirmRestore(model) }.disabled(model.busy || model.document == nil)
                     Divider()
                     Button("设置…", action: settings)
-                } label: { Label("更多操作", systemImage: "ellipsis.circle") }.help("更多操作")
+                } label: {
+                    Label("更多操作", systemImage: "ellipsis.circle")
+                }
+                .menuIndicator(.hidden)
+                .help("更多操作")
             }
         }
         .sheet(item: $sheet) { EditorView(model: model, item: $0) }
@@ -298,67 +310,70 @@ struct WorkspaceView: View {
     private var sidebar: some View {
         VStack(alignment: .leading, spacing: 0) {
             Text("本机")
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(.secondary)
-                .padding(.leading, 14)
-                .padding(.top, 10)
-                .padding(.bottom, 4)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(.secondary.opacity(0.85))
+                .padding(.leading, 16)
+                .padding(.top, 12)
+                .padding(.bottom, 5)
             SidebarRowView(
                 name: "系统 Hosts",
-                icon: "doc.badge.gearshape",
+                icon: "server.rack",
                 iconColor: (showsSource || model.selection == nil) ? .accentColor : .secondary,
                 selected: showsSource ? true : model.selection == nil,
-                hasWarning: false,
+                isDimmed: false,
                 hasPendingDraft: model.store.system.enabled && (model.pendingSystemDraft != nil || model.systemDraft != nil),
                 badgeText: model.store.system.enabled ? "已接管" : nil,
                 selectAction: { select(nil) }
             ) { EmptyView() }
             .padding(.horizontal, 8)
 
-            HStack(spacing: 5) {
+            HStack(spacing: 6) {
                 Text("配置分组")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(.secondary.opacity(0.85))
                 if !model.groups.isEmpty {
                     Text("\(model.groups.count)")
-                        .font(.caption2.monospacedDigit().weight(.medium))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 5)
+                        .font(.system(size: 10, weight: .medium).monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5.5)
                         .padding(.vertical, 1)
-                        .background(Color.primary.opacity(0.06), in: Capsule())
+                        .background(Color.primary.opacity(0.07), in: Capsule())
                 }
                 Spacer()
                 SidebarIconButton(systemImage: "plus", label: "新建分组", help: "新建分组（⌘N）") {
                     sheet = .group(nil)
                 }
             }
-            .padding(.leading, 14)
+            .padding(.leading, 16)
             .padding(.trailing, 8)
-            .padding(.top, 12)
-            .padding(.bottom, 4)
+            .padding(.top, 15)
+            .padding(.bottom, 5)
 
             ScrollView {
-                LazyVStack(spacing: 2) {
+                LazyVStack(spacing: 2.5) {
                     ForEach(model.groups) { group in
                         let selected = !showsSource && model.selection == group.id
                         let isEnabled = model.active[group.id] != nil
                         let issue = model.syntaxIssues[group.id]
                         SidebarRowView(
                             name: group.name,
-                            icon: issue != nil ? "exclamationmark.triangle.fill" : (isEnabled ? "doc.text.fill" : "doc.text"),
-                            iconColor: issue != nil ? .orange : (selected || isEnabled ? .accentColor : .secondary),
+                            icon: issue != nil ? "exclamationmark.triangle.fill" : (selected ? "doc.text.fill" : "doc.text"),
+                            iconColor: issue != nil ? .orange : (selected ? .accentColor : (isEnabled ? .secondary : .secondary.opacity(0.55))),
                             selected: selected,
-                            hasWarning: issue != nil,
+                            isDimmed: !isEnabled && !selected,
                             hasPendingDraft: issue == nil && model.hasUnappliedDraft(group),
                             badgeText: nil,
                             helpText: issue.map { "\(group.name)\n\($0)" } ?? group.name,
                             selectAction: { select(group.id) }
                         ) {
-                            Toggle("启用 " + group.name, isOn: Binding(get: { isEnabled }, set: { _ in model.toggle(group) }))
-                                .labelsHidden()
-                                .toggleStyle(.switch)
-                                .controlSize(.mini)
-                                .disabled(model.busy || model.document == nil)
+                            CompactSwitch(
+                                label: group.name,
+                                isOn: isEnabled,
+                                isRowSelected: selected,
+                                isDisabled: model.busy || model.document == nil
+                            ) {
+                                model.toggle(group)
+                            }
                         }
                         .contextMenu {
                             Button(isEnabled ? "停用分组" : "启用分组") { model.toggle(group) }
@@ -403,16 +418,17 @@ struct WorkspaceView: View {
                 Circle()
                     .fill(model.active.isEmpty ? Color.secondary.opacity(0.38) : Color.green)
                     .frame(width: 6, height: 6)
-                Text("已启用 \(model.active.count) 个分组")
+                Text(model.groups.isEmpty ? "暂无分组" : "已启用 \(model.active.count) / \(model.groups.count) 个分组")
                     .font(.caption)
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                 Spacer(minLength: 2)
                 SidebarIconButton(systemImage: "gearshape", label: "设置", help: "设置（⌘,）", action: settings)
             }
-            .padding(.leading, 12)
+            .padding(.leading, 14)
             .padding(.trailing, 8)
-            .frame(height: 28)
+            .frame(height: 30)
         }.background(SidebarMaterial())
     }
 
@@ -486,9 +502,11 @@ struct WorkspaceView: View {
                 StatusPill(label: "已接管", systemImage: "pencil", tint: .accentColor)
                 Text("/etc/hosts").font(.caption.monospaced()).lineLimit(1)
                 if model.pendingSystemDraft != nil {
-                    Text("· 草稿待保存").foregroundStyle(.secondary)
+                    StatusDotSeparator()
+                    Text("草稿待保存").foregroundStyle(.secondary)
                 } else if model.systemDraft != nil {
-                    Text("· 待应用更改").foregroundStyle(.orange)
+                    StatusDotSeparator()
+                    Text("待应用更改").foregroundStyle(.orange)
                 }
             } else if showsSource || model.selected == nil {
                 StatusPill(label: "只读", systemImage: "lock.fill", tint: .secondary)
@@ -498,7 +516,7 @@ struct WorkspaceView: View {
             } else if let group = model.selected {
                 let isEnabled = model.active[group.id] != nil
                 StatusPill(label: isEnabled ? "已启用" : "未启用", dotColor: isEnabled ? .green : .secondary.opacity(0.55),
-                           tint: isEnabled ? .primary : .secondary)
+                           tint: isEnabled ? .green : .secondary)
                 if model.pendingText[group.id] != nil {
                     Text("草稿待保存")
                 } else if model.hasUnappliedDraft(group) {
@@ -507,44 +525,81 @@ struct WorkspaceView: View {
                     Text("草稿已保存")
                 }
             }
-            Spacer(minLength: 4)
+
+            Spacer(minLength: 6)
+
             if duplicates.count > 0 {
                 Button { duplicatesExpanded.toggle() } label: {
-                    Label("\(duplicates.count) 项重复", systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(.orange).fixedSize()
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10))
+                        Text("\(duplicates.count) 项重复")
+                            .fontWeight(.medium)
+                    }
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2)
+                    .background(Color.orange.opacity(0.12), in: Capsule())
+                    .fixedSize()
                 }
                 .buttonStyle(.plain)
                 .onHover { inside in if inside { duplicatesPopover = true } }
                 .popover(isPresented: $duplicatesPopover, arrowEdge: .top) {
                     VStack(alignment: .leading, spacing: 0) {
-                        Text("全部重复位置 · \(duplicates.locationCount) 处").font(.headline).padding(10)
+                        HStack {
+                            Text("全部重复位置 · \(duplicates.locationCount) 处").font(.headline)
+                            Spacer()
+                            Text("\(duplicates.count) 项").font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(10)
                         Divider()
                         HostsDuplicateList(report: duplicates, open: openDuplicate)
                     }.frame(width: 450, height: 350)
                 }
                 .accessibilityIdentifier("duplicate-summary")
             }
-            Menu { HostsDuplicateSettings() } label: { Image(systemName: "slider.horizontal.3") }
-                .menuStyle(.borderlessButton).fixedSize().help("重复检测设置")
+
+            Menu { HostsDuplicateSettings() } label: {
+                HStack(spacing: 3.5) {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10))
+                    if duplicates.count == 0 {
+                        Text((duplicateDomains || duplicateAddresses) ? "查重" : "查重已关")
+                    }
+                }
+                .foregroundStyle(.secondary)
+                .padding(.horizontal, 5.5)
+                .padding(.vertical, 2)
+                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+            }
+            .menuStyle(.borderlessButton)
+            .menuIndicator(.hidden)
+            .fixedSize()
+            .help("重复检测设置")
+
             if let group = model.selected, !showsSource {
+                StatusDotSeparator()
                 Text("\(group.rules.count) 条映射")
                     .monospacedDigit()
                     .fixedSize()
-                Text("·").foregroundStyle(.quaternary)
             }
             if model.selected != nil || model.document != nil {
+                StatusDotSeparator()
                 Text("共 \(lineCount) 行").monospacedDigit().fixedSize()
             }
             if model.busy {
+                StatusDotSeparator()
                 ProgressView().controlSize(.mini)
                 Text("正在应用…").lineLimit(1)
             } else if hasDraft {
+                StatusDotSeparator()
                 HStack(spacing: 4) {
                     Circle().fill(.orange).frame(width: 5, height: 5)
                     Text("有更改待应用").foregroundStyle(.orange)
                 }.fixedSize()
             } else if !model.lastAction.isEmpty {
-                Text("· " + model.lastAction)
+                StatusDotSeparator()
+                Text(model.lastAction)
                     .lineLimit(1)
                     .truncationMode(.tail)
             }
@@ -552,7 +607,7 @@ struct WorkspaceView: View {
         .font(.caption)
         .foregroundStyle(.secondary)
         .padding(.horizontal, 12)
-        .frame(height: 28)
+        .frame(height: 30)
     }
 
     @ViewBuilder private var documentEditor: some View {
@@ -608,7 +663,7 @@ private struct SidebarRowView<Accessory: View>: View {
     let icon: String
     let iconColor: Color
     let selected: Bool
-    let hasWarning: Bool
+    let isDimmed: Bool
     let hasPendingDraft: Bool
     let badgeText: String?
     var helpText: String? = nil
@@ -617,17 +672,16 @@ private struct SidebarRowView<Accessory: View>: View {
     @ViewState private var isHovered = false
 
     var body: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 7) {
             Button(action: selectAction) {
                 HStack(spacing: 7) {
                     Image(systemName: icon)
-                        .font(.system(size: 13))
+                        .font(.system(size: 12.5, weight: selected ? .medium : .regular))
                         .frame(width: 16)
                         .foregroundStyle(iconColor)
                     Text(name)
-                        .font(.callout)
-                        .fontWeight(selected ? .medium : .regular)
-                        .foregroundStyle(Color.primary.opacity(selected ? 1 : 0.9))
+                        .font(.system(size: 13, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? Color.primary : (isDimmed ? Color.secondary : Color.primary.opacity(0.88)))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 0)
@@ -641,10 +695,10 @@ private struct SidebarRowView<Accessory: View>: View {
                         Text(badgeText)
                             .font(.system(size: 10, weight: .medium))
                             .foregroundStyle(selected ? Color.accentColor : .secondary)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 5.5)
                             .padding(.vertical, 1.5)
                             .background(
-                                (selected ? Color.accentColor : Color.primary).opacity(0.1),
+                                (selected ? Color.accentColor : Color.primary).opacity(0.11),
                                 in: Capsule()
                             )
                     }
@@ -656,12 +710,73 @@ private struct SidebarRowView<Accessory: View>: View {
             .help(helpText ?? name)
             accessory()
         }
-        .padding(.horizontal, 8)
+        .padding(.leading, 8)
+        .padding(.trailing, 7)
         .background(
-            selected ? Color.accentColor.opacity(0.16) : (isHovered ? Color.primary.opacity(0.05) : Color.clear),
+            selected ? Color.accentColor.opacity(0.20) : (isHovered ? Color.primary.opacity(0.055) : Color.clear),
             in: RoundedRectangle(cornerRadius: 7, style: .continuous)
         )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(selected ? Color.accentColor.opacity(0.32) : Color.clear, lineWidth: 1)
+        )
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct CompactSwitch: View {
+    let label: String
+    let isOn: Bool
+    let isRowSelected: Bool
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            ZStack(alignment: isOn ? .trailing : .leading) {
+                Capsule(style: .continuous)
+                    .fill(trackColor)
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(borderColor, lineWidth: 0.5)
+                    )
+                Circle()
+                    .fill(Color.white.opacity(isDisabled ? 0.55 : (isOn ? 0.98 : 0.82)))
+                    .shadow(color: .black.opacity(0.22), radius: 1, x: 0, y: 0.5)
+                    .frame(width: 11, height: 11)
+                    .padding(2)
+            }
+            .frame(width: 26, height: 15)
+            .contentShape(Rectangle().inset(by: -3))
+            .animation(.snappy(duration: 0.16), value: isOn)
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.42 : 1)
+        .onHover { isHovered = $0 }
+        .help((isOn ? "停用 " : "启用 ") + label)
+        .accessibilityLabel("启用 " + label)
+        .accessibilityValue(isOn ? "已启用" : "未启用")
+    }
+
+    private var trackColor: Color {
+        if isOn {
+            return Color.accentColor.opacity(isRowSelected ? 0.92 : (isHovered ? 0.84 : 0.66))
+        }
+        return Color.primary.opacity(isHovered ? 0.18 : 0.12)
+    }
+
+    private var borderColor: Color {
+        isOn ? Color.white.opacity(0.14) : Color.primary.opacity(0.10)
+    }
+}
+
+private struct StatusDotSeparator: View {
+    var body: some View {
+        Text("·")
+            .foregroundStyle(.quaternary)
+            .fixedSize()
     }
 }
 

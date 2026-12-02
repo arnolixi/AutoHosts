@@ -18,22 +18,44 @@ struct HostsDuplicateSettings: View {
     @AppStorage(HostsDuplicateOptions.domainsKey) private var domains = true
     @AppStorage(HostsDuplicateOptions.addressesKey) private var addresses = false
     @AppStorage(HostsDuplicateOptions.commentsKey) private var comments = false
+    var inMenu = true
+
     var body: some View {
         Toggle("检查重复域名", isOn: $domains)
         Toggle("检查重复 IP 地址", isOn: $addresses)
-        Divider()
+        if inMenu { Divider() }
         Toggle("包含注释中的域名和 IP", isOn: $comments)
     }
 }
 
 struct HostsDuplicateSettingsPage: View {
+    @AppStorage(HostsDuplicateOptions.domainsKey) private var domains = true
+    @AppStorage(HostsDuplicateOptions.addressesKey) private var addresses = false
+    @AppStorage(HostsDuplicateOptions.commentsKey) private var comments = false
+
     var body: some View {
         Form {
-            Section { HostsDuplicateSettings() } footer: {
-                Text("检查当前文档、系统 Hosts 与其他已启用分组。域名的 IPv4 与 IPv6 分开检查；开启注释检查后，# 后的域名和 IP 也参与比较。重复提醒始终不影响保存和应用。")
-                    .font(.caption).foregroundStyle(.secondary)
+            Section("检测目标") {
+                Toggle("检查重复域名", isOn: $domains)
+                Toggle("检查重复 IP 地址", isOn: $addresses)
             }
-        }.formStyle(.grouped)
+            Section {
+                Toggle(isOn: $comments) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("包含注释中的域名和 IP")
+                        Text("开启后，# 注释内的备选映射也会参与重复对比。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            } footer: {
+                Text("对比范围涵盖当前文档、系统 Hosts 与其他已启用分组；IPv4 与 IPv6 分别独立检查。重复提醒仅作辅助参考，不会阻止保存或应用。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .formStyle(.grouped)
+        .scrollDisabled(true)
     }
 }
 
@@ -48,29 +70,9 @@ struct HostsDuplicateList: View {
                     Section {
                         ForEach(group.locations) { location in
                             let doc = report.documents[location.document]
-                            Button { open(doc, location) } label: {
-                                HStack(alignment: .top, spacing: 8) {
-                                    Image(systemName: "arrow.turn.down.right").foregroundStyle(.secondary)
-                                    if compact {
-                                        Text("\(doc.name)\(doc.snapshot ? " · 生效" : "") · \(location.line):\(location.column)\(location.comment ? " · 注释" : "")")
-                                            .font(.caption).foregroundStyle(.secondary)
-                                            .lineLimit(1).frame(width: 170, alignment: .leading)
-                                        Text(preview(doc.text, location.range)).font(.system(size: 11, design: .monospaced))
-                                            .lineLimit(1).truncationMode(.middle)
-                                    } else {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text("\(doc.name)\(doc.snapshot ? " · 生效版本" : "") · 第 \(location.line) 行，列 \(location.column)\(location.comment ? " · 注释" : "")")
-                                                .font(.caption).foregroundStyle(.secondary)
-                                            Text(preview(doc.text, location.range)).font(.system(size: 11, design: .monospaced))
-                                                .lineLimit(1).truncationMode(.middle)
-                                        }
-                                    }
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.vertical, 3).padding(.horizontal, 5)
-                                .frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
+                            DuplicateLocationRow(doc: doc, location: location, compact: compact) {
+                                open(doc, location)
                             }
-                            .buttonStyle(.plain)
                             .accessibilityLabel("跳转到 \(doc.name) 第 \(location.line) 行，列 \(location.column)：\(location.match)")
                             .accessibilityIdentifier("duplicate-location-\(location.id)")
                         }
@@ -79,7 +81,9 @@ struct HostsDuplicateList: View {
                             Text(group.key.value).font(.system(.callout, design: .monospaced).weight(.semibold))
                                 .textSelection(.enabled)
                             Spacer(minLength: 4)
-                            Text("\(group.key.label) · \(group.locations.count) 处").font(.caption).foregroundStyle(.secondary)
+                            Text("\(group.key.label) · \(group.locations.count) 处")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
                         }.padding(.top, 4)
                     } footer: { Divider().padding(.vertical, 3) }
                 }
@@ -87,13 +91,73 @@ struct HostsDuplicateList: View {
         }
         .accessibilityIdentifier("duplicate-locations")
     }
+}
 
-    private func preview(_ text: String, _ range: NSRange) -> String {
-        let source = text as NSString
-        let line = source.lineRange(for: range)
-        let start = max(line.location, range.location - 35), end = min(NSMaxRange(line), NSMaxRange(range) + 65)
+private struct DuplicateLocationRow: View {
+    let doc: HostsDuplicateDocument
+    let location: HostsDuplicateOccurrence
+    let compact: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(alignment: .top, spacing: 8) {
+                Image(systemName: "arrow.turn.down.right")
+                    .font(.system(size: 11))
+                    .foregroundStyle(isHovered ? Color.accentColor : .secondary)
+                    .padding(.top, 1)
+                if compact {
+                    Text("\(doc.name)\(doc.snapshot ? " · 生效" : "") · \(location.line):\(location.column)\(location.comment ? " · 注释" : "")")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .frame(width: 176, alignment: .leading)
+                    snippetText
+                        .font(.system(size: 11.5, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                } else {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("\(doc.name)\(doc.snapshot ? " · 生效版本" : "") · 第 \(location.line) 行，列 \(location.column)\(location.comment ? " · 注释" : "")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        snippetText
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 3)
+            .padding(.horizontal, 6)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .background(
+            isHovered ? Color.primary.opacity(0.06) : Color.clear,
+            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+        )
+        .onHover { isHovered = $0 }
+    }
+
+    private var snippetText: Text {
+        let source = doc.text as NSString
+        let line = source.lineRange(for: location.range)
+        let start = max(line.location, location.range.location - 35)
+        let end = min(NSMaxRange(line), NSMaxRange(location.range) + 65)
         let safe = source.rangeOfComposedCharacterSequences(for: NSRange(location: start, length: end - start))
-        return source.substring(with: safe).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard safe.location <= location.range.location, NSMaxRange(location.range) <= NSMaxRange(safe) else {
+            return Text(source.substring(with: safe).trimmingCharacters(in: .whitespacesAndNewlines))
+        }
+        let before = source.substring(with: NSRange(location: safe.location, length: location.range.location - safe.location))
+            .replacingOccurrences(of: #"^\s+"#, with: "", options: .regularExpression)
+        let match = source.substring(with: location.range)
+        let after = source.substring(with: NSRange(location: NSMaxRange(location.range), length: NSMaxRange(safe) - NSMaxRange(location.range)))
+            .replacingOccurrences(of: #"\s+$"#, with: "", options: .regularExpression)
+        return Text("\(Text(before).foregroundColor(.secondary))\(Text(match).bold().foregroundColor(.orange))\(Text(after).foregroundColor(.secondary))")
     }
 }
 
@@ -105,18 +169,32 @@ struct HostsDuplicatePanel: View {
         VStack(spacing: 0) {
             HStack(spacing: 8) {
                 Button { expanded.toggle() } label: {
-                    Label("全部重复项 · \(report.count) 项，\(report.locationCount) 处", systemImage: expanded ? "chevron.down" : "chevron.right")
-                        .foregroundStyle(.orange)
+                    HStack(spacing: 5) {
+                        Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                            .font(.system(size: 10, weight: .semibold))
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 10.5))
+                        Text("重复映射提醒 · \(report.count) 项（共 \(report.locationCount) 处）")
+                            .fontWeight(.medium)
+                    }
+                    .foregroundStyle(.orange)
                 }.buttonStyle(.plain).accessibilityIdentifier("toggle-duplicates")
                 Spacer(minLength: 0)
-                Text("点击位置跳转").foregroundStyle(.secondary)
-                Menu { HostsDuplicateSettings() } label: { Image(systemName: "slider.horizontal.3") }
-                    .menuStyle(.borderlessButton).fixedSize().help("重复检测设置")
-            }.font(.caption).padding(.horizontal, 12).frame(height: 28)
+                Text("点击条目定位").foregroundStyle(.secondary)
+                Menu { HostsDuplicateSettings() } label: {
+                    Image(systemName: "slider.horizontal.3")
+                        .foregroundStyle(.secondary)
+                }
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+                .help("重复检测设置")
+            }.font(.caption).padding(.horizontal, 12).frame(height: 29)
             if expanded {
-                HostsDuplicateList(report: report, compact: true, open: open).frame(height: 190)
+                Divider()
+                HostsDuplicateList(report: report, compact: true, open: open).frame(height: 186)
             }
-        }.background(Color.orange.opacity(0.035))
+        }.background(Color.orange.opacity(0.05))
     }
 }
 

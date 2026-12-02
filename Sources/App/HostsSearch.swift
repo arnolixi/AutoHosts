@@ -180,7 +180,7 @@ private struct SearchHitRow: View {
                     .foregroundStyle(.secondary)
                     .fixedSize()
 
-                Text("\(Text(before).foregroundColor(.secondary))\(Text(match).bold().foregroundColor(.accentColor))\(Text(after).foregroundColor(.secondary))")
+                Text("\(Text(before).foregroundColor(.secondary))\(Text(match).bold().foregroundColor(Color(nsColor: HostsSyntaxTheme.ipAddress)))\(Text(after).foregroundColor(.secondary))")
                     .font(.system(size: 12, design: .monospaced))
                     .lineLimit(1)
                     .truncationMode(.middle)

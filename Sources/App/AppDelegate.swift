@@ -109,6 +109,8 @@ import Combine
             w.title = "AutoHosts"
             w.titleVisibility = .hidden
             w.toolbarStyle = .unifiedCompact
+            w.titlebarSeparatorStyle = .line
+            w.minSize = NSSize(width: 560, height: 340)
             w.isReleasedWhenClosed = false
             w.contentViewController = NSHostingController(rootView: content)
             w.setFrame(NSRect(x: 0, y: 0, width: 980, height: 638), display: false)
@@ -351,11 +353,11 @@ private struct SettingsView: View {
             UpdateSettingsView(updates: delegate.updates)
                 .tabItem { Label("更新", systemImage: "arrow.down.circle") }.tag(SettingsTab.updates)
         }
-        .frame(width: 500, height: tab.height)
+        .frame(width: 528, height: tab.height)
         .onChange(of: tab) { oldTab, newTab in
             if oldTab == .sync { delegate.webDAV.finishConnectionEditsIfValid() }
             guard let window = delegate.settingsWindow else { return }
-            var frame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 500, height: newTab.height))
+            var frame = window.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 528, height: newTab.height))
             frame.origin = NSPoint(x: window.frame.minX, y: window.frame.maxY - frame.height)
             window.setFrame(frame, display: true, animate: true)
         }

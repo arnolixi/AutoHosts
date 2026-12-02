@@ -1,5 +1,41 @@
 import AppKit
 
+/// 编辑器配色与排版常量；随行号栏一起编译，便于独立测试。
+enum HostsSyntaxTheme {
+    static let lineSpacing: CGFloat = 4.5
+
+    static let ipAddress = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return dark
+            ? NSColor(srgbRed: 0.42, green: 0.72, blue: 1.00, alpha: 1.0)
+            : NSColor(srgbRed: 0.04, green: 0.32, blue: 0.72, alpha: 1.0)
+    }
+
+    static let protectedHost = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return dark
+            ? NSColor(srgbRed: 0.34, green: 0.83, blue: 0.86, alpha: 1.0)
+            : NSColor(srgbRed: 0.05, green: 0.46, blue: 0.54, alpha: 1.0)
+    }
+
+    static let aliasHost = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return dark ? NSColor(white: 0.82, alpha: 1.0) : NSColor(white: 0.24, alpha: 1.0)
+    }
+
+    static let comment = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return dark
+            ? NSColor(srgbRed: 0.50, green: 0.55, blue: 0.62, alpha: 1.0)
+            : NSColor(srgbRed: 0.43, green: 0.47, blue: 0.52, alpha: 1.0)
+    }
+
+    static let readOnlyBackground = NSColor(name: nil) { appearance in
+        let dark = appearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        return dark ? NSColor(white: 0.13, alpha: 1) : NSColor(white: 0.972, alpha: 1)
+    }
+}
+
 /// UTF-16 offsets of logical line starts, including the empty line after a final terminator.
 struct HostsLineIndex {
     private(set) var starts = [0]
@@ -84,11 +120,11 @@ final class HostsEditorPane: NSView {
 
 final class HostsLineRuler: NSView {
     private weak var editor: NSTextView?
-    private var width: CGFloat = 31
+    private var width: CGFloat = 38
     override var intrinsicContentSize: NSSize { NSSize(width: width, height: NSView.noIntrinsicMetric) }
     private(set) var lines = HostsLineIndex()
-    private let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
-    private let activeNumberFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+    private let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+    private let activeNumberFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
     override var isFlipped: Bool { true }
 
     init(scroll: NSScrollView, editor: NSTextView) {
@@ -108,7 +144,7 @@ final class HostsLineRuler: NSView {
 
     func update(_ source: NSString, edited: NSRange, delta: Int) {
         lines.update(source, edited: edited, delta: delta)
-        let width = CGFloat(max(2, String(lines.starts.count).count)) * 7.5 + 16
+        let width = CGFloat(max(2, String(lines.starts.count).count)) * 8 + 22
         if self.width != width { self.width = width; invalidateIntrinsicContentSize() }
         needsDisplay = true
     }
@@ -116,9 +152,9 @@ final class HostsLineRuler: NSView {
     override func draw(_ rect: NSRect) {
         (editor?.backgroundColor ?? .textBackgroundColor).setFill()
         rect.fill()
-        NSColor.labelColor.withAlphaComponent(0.024).setFill()
+        NSColor.labelColor.withAlphaComponent(0.022).setFill()
         rect.fill()
-        NSColor.separatorColor.withAlphaComponent(0.6).setFill()
+        NSColor.separatorColor.withAlphaComponent(0.38).setFill()
         NSRect(x: bounds.maxX - 0.5, y: rect.minY, width: 0.5, height: rect.height).fill()
         guard let editor, let layout = editor.layoutManager,
               let container = editor.textContainer, let font = editor.font else { return }
@@ -137,6 +173,7 @@ final class HostsLineRuler: NSView {
             let sel = editor.selectedRange()
             return sel.length == 0 ? lines.line(at: min(sel.location, length)) : nil
         }()
+        let defaultHeight = layout.defaultLineHeight(for: font)
         let defaultAttrs: [NSAttributedString.Key: Any] = [.font: numberFont, .foregroundColor: NSColor.tertiaryLabelColor]
         let activeAttrs: [NSAttributedString.Key: Any] = [.font: activeNumberFont, .foregroundColor: NSColor.labelColor]
         var i = lines.line(at: chars.location)
@@ -145,18 +182,20 @@ final class HostsLineRuler: NSView {
             if start > NSMaxRange(chars) { break }
             if start >= chars.location {
                 let fragment: NSRect
+                let glyphHeight: CGFloat
                 if start == length {
                     fragment = layout.extraLineFragmentRect
+                    glyphHeight = fragment.height > 0 ? min(fragment.height, defaultHeight) : defaultHeight
                 } else {
                     let glyph = layout.glyphIndexForCharacter(at: start)
                     fragment = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
+                    glyphHeight = fragment.height > defaultHeight ? fragment.height - HostsSyntaxTheme.lineSpacing : (fragment.height > 0 ? fragment.height : defaultHeight)
                 }
-                let height = fragment.height > 0 ? fragment.height : layout.defaultLineHeight(for: font)
-                let y = convert(NSPoint(x: 0, y: origin.y + fragment.minY + height / 2), from: editor).y
+                let y = convert(NSPoint(x: 0, y: origin.y + fragment.minY + glyphHeight / 2), from: editor).y
                 let attrs = i == activeLine ? activeAttrs : defaultAttrs
                 let label = String(i + 1) as NSString
                 let size = label.size(withAttributes: attrs)
-                label.draw(at: NSPoint(x: bounds.maxX - 7 - size.width, y: y - size.height / 2), withAttributes: attrs)
+                label.draw(at: NSPoint(x: bounds.maxX - 10 - size.width, y: y - size.height / 2), withAttributes: attrs)
             }
             i += 1
         }
