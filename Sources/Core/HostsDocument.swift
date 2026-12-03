@@ -8,6 +8,7 @@ struct HostsDocument {
     let base: [Line]
     let active: [UUID: String]
     let entries: [HostSyntax.Entry]
+    private let entryRanges: [NSRange]
     // This snapshot is immutable; UI refreshes must not hash or rebuild the file.
     let version: String
     let baseText: String
@@ -24,16 +25,20 @@ struct HostsDocument {
         }
         original = data
         version = digest(data)
-        var baseText = text
+        // Foundation strips a leading UTF-8 BOM. Keep it in the editable, byte-exact baseline.
+        var baseText = data.starts(with: [0xef, 0xbb, 0xbf]) ? String(decoding: data, as: UTF8.self) : text
         var lines: [Line] = []
-        var start = data.startIndex
-        while start < data.endIndex {
-            let stop = data[start...].firstIndex(of: 10) ?? data.endIndex
-            let crlf = stop < data.endIndex && stop > start && data[stop - 1] == 13
-            let bytes = data[start..<(crlf ? stop - 1 : stop)]
-            lines.append(Line(text: String(decoding: bytes, as: UTF8.self),
-                              ending: stop == data.endIndex ? "" : (crlf ? "\r\n" : "\n")))
-            start = stop < data.endIndex ? stop + 1 : stop
+        data.withUnsafeBytes { buffer in
+            let bytes = buffer.bindMemory(to: UInt8.self)
+            var start = 0
+            while start < bytes.count {
+                let stop = bytes[start...].firstIndex(of: 10) ?? bytes.count
+                let crlf = stop < bytes.count && stop > start && bytes[stop - 1] == 13
+                let content = bytes[start..<(crlf ? stop - 1 : stop)]
+                lines.append(Line(text: String(decoding: content, as: UTF8.self),
+                                  ending: stop == bytes.count ? "" : (crlf ? "\r\n" : "\n")))
+                start = stop + 1
+            }
         }
         let starts = lines.indices.filter { lines[$0].text == Self.begin }
         let ends = lines.indices.filter { lines[$0].text == Self.end }
@@ -59,7 +64,30 @@ struct HostsDocument {
         base = lines
         self.baseText = baseText
         self.active = active
-        entries = lines.enumerated().compactMap { HostSyntax.entry($0.element.text, id: $0.offset) }
+        var entries: [HostSyntax.Entry] = [], ranges: [NSRange] = []
+        var offset = 0
+        for (id, line) in lines.enumerated() {
+            let length = line.text.utf16.count
+            if let entry = HostSyntax.entry(line.text, id: id) {
+                entries.append(entry)
+                ranges.append(NSRange(location: offset, length: length))
+            }
+            offset += length + line.ending.utf8.count
+        }
+        self.entries = entries
+        entryRanges = ranges
+    }
+
+    func selectedEntries(in selection: NSRange) -> [HostSyntax.Entry] {
+        guard selection.length > 0, selection.location >= 0, selection.location != NSNotFound else { return [] }
+        var low = 0, high = entryRanges.count
+        while low < high {
+            let mid = (low + high) / 2
+            if NSMaxRange(entryRanges[mid]) <= selection.location { low = mid + 1 } else { high = mid }
+        }
+        var end = low
+        while end < entryRanges.count && entryRanges[end].location - selection.location < selection.length { end += 1 }
+        return Array(entries[low..<end])
     }
 
     func render(_ request: ApplyRequest) throws -> Data {
@@ -112,47 +140,47 @@ struct HostsDocument {
     }
 
     private func renderGroups(_ groups: [Group], migrating ids: Set<Int>) throws -> Data {
-        let migrated = entries.filter { ids.contains($0.id) }
+        if groups.isEmpty && ids.isEmpty { return Data(baseText.utf8) }
+        let migrated = ids.isEmpty ? [] : entries.filter { ids.contains($0.id) }
         guard migrated.count == ids.count, migrated.allSatisfy(\.canMigrate) else {
             throw HostsError("只能接管完整的自定义映射行。系统基础条目受保护。")
         }
         // Repeated hostnames are advisory in the editor. Preserve distinct addresses,
         // while continuing to collapse identical mappings in the managed block.
-        struct Key: Hashable { let host: String; let v6: Bool }
-        var mappings: [Key: Set<String>] = [:]
+        struct Mapping: Hashable { let host: String; let ip: String }
+        var required = Set<Mapping>()
+        for entry in migrated {
+            for domain in entry.domains { required.insert(Mapping(host: HostSyntax.key(domain), ip: entry.ip)) }
+        }
+        var mappings = Set<Mapping>()
         for entry in entries where !ids.contains(entry.id) {
             for domain in entry.domains {
-                let key = Key(host: HostSyntax.key(domain), v6: entry.ip.contains(":"))
-                mappings[key, default: []].insert(entry.ip)
+                mappings.insert(Mapping(host: HostSyntax.key(domain), ip: entry.ip))
             }
         }
-        var lines: [String] = [], revisions: [String] = [], included: [Key: Set<String>] = [:]
+        var lines = "", revisions = ""
         var groupIDs: Set<UUID> = []
         for group in groups {
             guard groupIDs.insert(group.id).inserted, HostSyntax.singleLine(group.name),
                   !group.name.trimmingCharacters(in: .whitespaces).isEmpty, group.name.utf8.count <= 256 else {
                 throw HostsError("分组名称无效或分组重复。")
             }
-            revisions.append("# group \(group.id.uuidString) \(try group.revision())")
+            revisions += "# group \(group.id.uuidString) \(try group.revision())\n"
             for raw in group.rules {
                 let rule = try raw.checked()
-                let key = Key(host: HostSyntax.key(rule.domain), v6: rule.ip.contains(":"))
-                included[key, default: []].insert(rule.ip)
-                if mappings[key, default: []].insert(rule.ip).inserted {
-                    if !rule.note.isEmpty { lines.append("# note " + rule.note) }
-                    lines.append("\(rule.ip)\t\(rule.domain)")
+                let mapping = Mapping(host: HostSyntax.key(rule.domain), ip: rule.ip)
+                if !required.isEmpty { required.remove(mapping) }
+                if mappings.insert(mapping).inserted {
+                    if !rule.note.isEmpty { lines += "# note " + rule.note + "\n" }
+                    lines += "\(rule.ip)\t\(rule.domain)\n"
                 }
             }
         }
-        for entry in migrated {
-            for host in entry.domains {
-                let key = Key(host: HostSyntax.key(host), v6: entry.ip.contains(":"))
-                guard included[key]?.contains(entry.ip) == true else { throw HostsError("接管会改变 \(host) 的解析，操作已取消。") }
-            }
+        if let missing = required.first {
+            throw HostsError("接管会改变 \(missing.host) 的解析，操作已取消。")
         }
-        let baseline = base.enumerated().compactMap { ids.contains($0.offset) ? nil : $0.element.raw }.joined()
-        if groups.isEmpty { return Data(baseline.utf8) }
-        let body = (revisions + lines).joined(separator: "\n") + "\n"
+        let baseline = ids.isEmpty ? baseText : base.enumerated().lazy.compactMap { ids.contains($0.offset) ? nil : $0.element.raw }.joined()
+        let body = revisions + lines
         let block = Self.begin + "\n# sha256 " + digest(Data(body.utf8)) + "\n" + body + Self.end + "\n"
         let result = baseline.isEmpty || baseline.utf8.last == 10 ? baseline + block : block + baseline
         guard result.utf8.count <= Self.limit else { throw HostsError("应用后 hosts 超过 8 MiB。") }

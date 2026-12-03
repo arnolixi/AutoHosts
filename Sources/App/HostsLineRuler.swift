@@ -123,6 +123,9 @@ final class HostsLineRuler: NSView {
     private var width: CGFloat = 38
     override var intrinsicContentSize: NSSize { NSSize(width: width, height: NSView.noIntrinsicMetric) }
     private(set) var lines = HostsLineIndex()
+    var errorLine: Int? {
+        didSet { if oldValue != errorLine { needsDisplay = true; editor?.needsDisplay = true } }
+    }
     private let numberFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
     private let activeNumberFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
     override var isFlipped: Bool { true }
@@ -176,6 +179,7 @@ final class HostsLineRuler: NSView {
         let defaultHeight = layout.defaultLineHeight(for: font)
         let defaultAttrs: [NSAttributedString.Key: Any] = [.font: numberFont, .foregroundColor: NSColor.tertiaryLabelColor]
         let activeAttrs: [NSAttributedString.Key: Any] = [.font: activeNumberFont, .foregroundColor: NSColor.labelColor]
+        let errorAttrs: [NSAttributedString.Key: Any] = [.font: activeNumberFont, .foregroundColor: NSColor.systemOrange]
         var i = lines.line(at: chars.location)
         while i < lines.starts.count {
             let start = lines.starts[i]
@@ -192,10 +196,15 @@ final class HostsLineRuler: NSView {
                     glyphHeight = fragment.height > defaultHeight ? fragment.height - HostsSyntaxTheme.lineSpacing : (fragment.height > 0 ? fragment.height : defaultHeight)
                 }
                 let y = convert(NSPoint(x: 0, y: origin.y + fragment.minY + glyphHeight / 2), from: editor).y
-                let attrs = i == activeLine ? activeAttrs : defaultAttrs
+                let isError = i + 1 == errorLine
+                let attrs = isError ? errorAttrs : (i == activeLine ? activeAttrs : defaultAttrs)
                 let label = String(i + 1) as NSString
                 let size = label.size(withAttributes: attrs)
                 label.draw(at: NSPoint(x: bounds.maxX - 10 - size.width, y: y - size.height / 2), withAttributes: attrs)
+                if isError {
+                    NSColor.systemOrange.setFill()
+                    NSBezierPath(ovalIn: NSRect(x: 4, y: y - 2, width: 4, height: 4)).fill()
+                }
             }
             i += 1
         }

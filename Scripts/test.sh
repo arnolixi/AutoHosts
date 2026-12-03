@@ -17,7 +17,7 @@ run_suite system-hosts -parse-as-library "${model[@]}" Tests/SystemHosts/main.sw
 run_suite editor -parse-as-library Sources/App/{HostsSearchIndex,HostsLineRuler,HostsDuplicates}.swift Tests/Editor/main.swift
 
 if [[ "${1:-}" == "--benchmark" ]]; then
-    run_suite performance -Osize -whole-module-optimization "${model[@]}" Tests/Performance/main.swift
+    run_suite performance -Osize -whole-module-optimization "${model[@]}" Sources/App/HostsDuplicates.swift Tests/Performance/main.swift
 fi
 
 if [[ "${1:-}" == "--ui" ]]; then

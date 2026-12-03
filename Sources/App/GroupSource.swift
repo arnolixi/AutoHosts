@@ -41,40 +41,47 @@ struct EditorLibrary: Codable {
     }
 
     func text(for group: Group) -> String {
-        sources[group.id.uuidString] ?? group.rules.map {
-            "\($0.ip)\t\($0.domain)" + ($0.note.isEmpty ? "" : "  # \($0.note)") + "\n"
-        }.joined()
+        sources[group.id.uuidString] ?? GroupSource.text(for: group.rules)
     }
 }
 
 enum GroupSource {
+    static func text(for rules: [Rule]) -> String {
+        var text = ""
+        for rule in rules {
+            text += "\(rule.ip)\t\(rule.domain)"
+            if !rule.note.isEmpty { text += "  # " + rule.note }
+            text += "\n"
+        }
+        return text
+    }
+
     private struct Fields: Hashable {
         let ip: String
         let domain: String
         let note: String
-        init(_ rule: Rule) { ip = rule.ip; domain = rule.domain; note = rule.note }
+        init(ip: String, domain: String, note: String) { self.ip = ip; self.domain = domain; self.note = note }
+        init(_ rule: Rule) { self.init(ip: rule.ip, domain: rule.domain, note: rule.note) }
     }
 
     static func rules(_ text: String, previous: [Rule], applied: [Rule]?) throws -> [Rule] {
-        let parsed = HostSyntax.paste(text)
-        if let issue = parsed.issues.first { throw HostsError(issue) }
-        let fields = parsed.rules.map(Fields.init)
+        var fields: [Fields] = []
+        try HostSyntax.readEntries(in: text) { entry in
+            for domain in entry.domains { fields.append(Fields(ip: entry.ip, domain: domain, note: entry.note)) }
+        } onIssue: { throw $0 }
         // Whitespace, comment-only lines and editing back to the applied content do not create a new hosts revision.
-        if let applied, fields == applied.map(Fields.init) { return applied }
-        var matches = Dictionary(grouping: previous.reversed(), by: Fields.init)
-        return zip(parsed.rules, fields).map { rule, key in matches[key]?.popLast() ?? rule }
-    }
-
-    static func selectedEntries(in document: HostsDocument, range: NSRange) -> [HostSyntax.Entry] {
-        guard range.length > 0, range.location != NSNotFound else { return [] }
-        var offset = 0
-        var lines = Set<Int>()
-        for (index, line) in document.base.enumerated() {
-            if offset >= NSMaxRange(range) { break }
-            let length = line.text.utf16.count
-            if NSIntersectionRange(range, NSRange(location: offset, length: length)).length > 0 { lines.insert(index) }
-            offset += length + line.ending.utf16.count
+        if let applied, fields.count == applied.count, fields.elementsEqual(applied, by: { $0 == Fields($1) }) {
+            return applied
         }
-        return document.entries.filter { lines.contains($0.id) }
+        var prefix = 0
+        while prefix < min(fields.count, previous.count), fields[prefix] == Fields(previous[prefix]) { prefix += 1 }
+        if prefix == fields.count { return prefix == previous.count ? previous : Array(previous.prefix(prefix)) }
+        var matches = Dictionary(grouping: previous.dropFirst(prefix).reversed(), by: Fields.init)
+        var result = Array(previous.prefix(prefix))
+        result.reserveCapacity(fields.count)
+        for field in fields.dropFirst(prefix) {
+            result.append(matches[field]?.popLast() ?? Rule(domain: field.domain, ip: field.ip, note: field.note))
+        }
+        return result
     }
 }

@@ -60,6 +60,7 @@ import Combine
     var window: NSWindow?
     var settingsWindow: NSWindow?
     var status: NSStatusItem?
+    private var statusCountObserver: AnyCancellable?
     private var idleAfterWrite: AnyCancellable?
     private var handingOff = false
     var showStatus: Bool { UserDefaults.standard.object(forKey: "menuBar") as? Bool ?? true }
@@ -208,12 +209,14 @@ import Combine
             mark?.isTemplate = true
             item.button?.image = mark
             item.button?.setAccessibilityLabel("AutoHosts")
-            item.button?.toolTip = "AutoHosts"
+            statusCountObserver = model.$document.map { $0?.active.count ?? 0 }.removeDuplicates()
+                .sink { [weak item] count in item?.button?.toolTip = "AutoHosts · 已启用 \(count) 个分组" }
             let menu = NSMenu()
             menu.delegate = self
             item.menu = menu
             status = item
         } else if !show, let status {
+            statusCountObserver = nil
             NSStatusBar.system.removeStatusItem(status)
             self.status = nil
         }
@@ -238,32 +241,73 @@ import Combine
     @objc func toggle(_ sender: NSMenuItem) {
         if let id = sender.representedObject as? UUID, let group = model.groups.first(where: { $0.id == id }) { model.toggle(group) }
     }
+    @objc private func applyDrafts() { model.applyDrafts() }
+    @objc private func disableAllGroups() { model.disableAllGroups() }
+
     func menuNeedsUpdate(_ menu: NSMenu) {
         model.reload()
         menu.removeAllItems()
         menu.autoenablesItems = false
-        let heading = menu.addItem(withTitle: "分组 · 已启用 \(model.active.count) 个", action: nil, keyEquivalent: "")
-        heading.isEnabled = false
+        func action(_ title: String, _ symbol: String, _ selector: Selector, target: AnyObject, key: String = "", enabled: Bool = true) {
+            let item = menu.addItem(withTitle: title, action: selector, keyEquivalent: key)
+            item.target = target
+            item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+            item.image?.size = NSSize(width: 16, height: 16)
+            item.image?.isTemplate = true
+            item.isEnabled = enabled
+        }
+        menu.addItem(.sectionHeader(title: "配置分组 · 已启用 \(model.active.count) / \(model.groups.count)"))
+        if model.groups.isEmpty {
+            menu.addItem(withTitle: "暂无分组", action: nil, keyEquivalent: "").isEnabled = false
+        }
         for group in model.groups {
             let item = menu.addItem(withTitle: group.name, action: #selector(toggle(_:)), keyEquivalent: "")
             item.target = self
             item.representedObject = group.id
             item.state = model.active[group.id] == nil ? .off : .on
+            if model.syntaxIssues[group.id] != nil { item.badge = NSMenuItemBadge(string: "格式有误") }
+            else if model.hasUnappliedDraft(group) { item.badge = NSMenuItemBadge(string: "待应用") }
             item.isEnabled = !model.busy && model.document != nil
         }
         menu.addItem(.separator())
+        if !model.active.isEmpty {
+            if model.hasDraft {
+                action("应用分组更改", "checkmark.circle", #selector(applyDrafts), target: self, enabled: !model.busy)
+            }
+            action("停用所有分组", "xmark.circle", #selector(disableAllGroups), target: self, enabled: !model.busy && model.document != nil)
+            menu.addItem(.separator())
+        }
         if let networkService, networkService.preferences.enabled {
             let info = menu.addItem(withTitle: networkService.status.components(separatedBy: .newlines).first ?? "网络自动切换", action: nil, keyEquivalent: "")
             info.isEnabled = false
-            menu.addItem(withTitle: "重新匹配网络", action: #selector(matchNetwork), keyEquivalent: "").target = self
+            action("重新匹配网络", "arrow.clockwise", #selector(matchNetwork), target: self)
             menu.addItem(.separator())
         }
-        menu.addItem(withTitle: "打开 AutoHosts", action: #selector(showWindow), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "检查更新…", action: #selector(AppUpdates.check), keyEquivalent: "").target = updates
-        menu.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: "").target = self
+        action("打开 AutoHosts", "macwindow", #selector(showWindow), target: self)
+        action("检查更新…", "arrow.down.circle", #selector(AppUpdates.check), target: updates)
+        action("设置…", "gearshape", #selector(showSettings), target: self)
         menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 AutoHosts", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        action("退出 AutoHosts", "power", #selector(NSApplication.terminate(_:)), target: NSApp, key: "q")
     }
+    @objc func showAbout() {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.alignment = .center
+        paragraph.lineSpacing = 3
+        let baseAttrs: [NSAttributedString.Key: Any] = [
+            .font: NSFont.systemFont(ofSize: 11.5),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: paragraph
+        ]
+        let credits = NSMutableAttributedString(string: "macOS 原生 hosts 分组与网络自动切换工具\n", attributes: baseAttrs)
+        let repository = URL(string: "https://github.com/arnolixi/AutoHosts")!
+        var linkAttrs = baseAttrs
+        linkAttrs[.link] = repository
+        credits.append(NSAttributedString(string: "GitHub · arnolixi/AutoHosts", attributes: linkAttrs))
+        credits.append(NSAttributedString(string: "\nMIT License", attributes: baseAttrs))
+        NSApp.activate(ignoringOtherApps: true)
+        NSApp.orderFrontStandardAboutPanel(options: [.credits: credits])
+    }
+
     func buildMenu() {
         let bar = NSMenu()
         func submenu(_ title: String) -> NSMenu {
@@ -273,6 +317,8 @@ import Combine
             return menu
         }
         let app = submenu("AutoHosts")
+        app.addItem(withTitle: "关于 AutoHosts", action: #selector(showAbout), keyEquivalent: "").target = self
+        app.addItem(.separator())
         app.addItem(withTitle: "检查更新…", action: #selector(AppUpdates.check), keyEquivalent: "").target = updates
         app.addItem(withTitle: "设置…", action: #selector(showSettings), keyEquivalent: ",").target = self
         app.addItem(.separator())
@@ -288,6 +334,7 @@ import Combine
             edit.addItem(withTitle: label, action: Selector(action), keyEquivalent: key)
         }
         edit.addItem(.separator())
+        edit.addItem(withTitle: "切换注释", action: #selector(PlainHostsView.toggleComment(_:)), keyEquivalent: "/")
         let documentSearch = edit.addItem(withTitle: "查找当前文档…", action: #selector(find), keyEquivalent: "")
         let globalSearch = edit.addItem(withTitle: "全局搜索…", action: #selector(searchAll), keyEquivalent: "")
         documentSearch.identifier = SearchCommand.document.menuID

@@ -1,8 +1,9 @@
 import AppKit
 import SwiftUI
 
-private final class PlainHostsView: NSTextView {
+final class PlainHostsView: NSTextView {
     var acceptsFind = true
+    var onReadOnlyAttempt: (() -> Void)?
     var focusWhenAttached = false
     var scrollToTopWhenAttached = true
     weak var lineRuler: HostsLineRuler?
@@ -27,6 +28,7 @@ private final class PlainHostsView: NSTextView {
 
     override func drawBackground(in rect: NSRect) {
         super.drawBackground(in: rect)
+        drawErrorLine(in: rect)
         guard isEditable, acceptsFind, window?.firstResponder === self else { return }
         let sel = selectedRange()
         guard sel.length == 0, let layout = layoutManager, let storage = textStorage else { return }
@@ -61,6 +63,24 @@ private final class PlainHostsView: NSTextView {
         }
     }
 
+    private func drawErrorLine(in rect: NSRect) {
+        guard let ruler = lineRuler, let number = ruler.errorLine,
+              (1...ruler.lines.starts.count).contains(number),
+              let layout = layoutManager, let container = textContainer, let length = textStorage?.length else { return }
+        let start = ruler.lines.starts[number - 1]
+        let end = number < ruler.lines.starts.count ? ruler.lines.starts[number] : length
+        let origin = textContainerOrigin
+        let visible = layout.glyphRange(forBoundingRect: rect.offsetBy(dx: -origin.x, dy: -origin.y), in: container)
+        let chars = layout.characterRange(forGlyphRange: visible, actualGlyphRange: nil)
+        let range = NSIntersectionRange(chars, NSRange(location: start, length: end - start))
+        guard range.length > 0 else { return }
+        let glyphs = layout.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
+        NSColor.systemOrange.withAlphaComponent(0.06).setFill()
+        layout.enumerateLineFragments(forGlyphRange: glyphs) { fragment, _, _, _, _ in
+            NSRect(x: 0, y: origin.y + fragment.minY, width: self.bounds.width, height: fragment.height).intersection(rect).fill()
+        }
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         guard string.isEmpty, !placeholder.isEmpty, let font else { return }
@@ -89,8 +109,79 @@ private final class PlainHostsView: NSTextView {
         }
     }
 
+    private var canToggleComment: Bool { isEditable && acceptsFind && !hasMarkedText() }
+
+    override func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(toggleComment(_:)) { return canToggleComment }
+        return super.validateMenuItem(menuItem)
+    }
+
+    @objc func toggleComment(_ sender: Any?) {
+        guard canToggleComment, let storage = textStorage else { return }
+        let source = storage.mutableString
+        let selection = selectedRange()
+        let last = selection.length == 0 ? selection.location : NSMaxRange(selection) - 1
+        var start = 0
+        source.getLineStart(&start, end: nil, contentsEnd: nil, for: NSRange(location: selection.location, length: 0))
+        let blockStart = start
+        var end = start
+        // Each prefix marks the insertion point and the existing comment marker, if any.
+        var prefixes: [(range: NSRange, blank: Bool)] = []
+        repeat {
+            var contentEnd = 0
+            source.getLineStart(nil, end: &end, contentsEnd: &contentEnd, for: NSRange(location: start, length: 0))
+            let content = NSRange(location: start, length: contentEnd - start)
+            let token = source.rangeOfCharacter(from: CharacterSet.whitespaces.inverted, options: [], range: content)
+            let blank = token.location == NSNotFound
+            let offset = blank ? start : token.location
+            var length = 0
+            if !blank && source.character(at: offset) == 35 {
+                length = offset + 1 < contentEnd && source.character(at: offset + 1) == 32 ? 2 : 1
+            }
+            prefixes.append((NSRange(location: offset, length: length), blank))
+            start = end
+        } while end <= last && end < source.length
+
+        let nonblank = prefixes.filter { !$0.blank }
+        let removing = !nonblank.isEmpty && nonblank.allSatisfy { $0.range.length > 0 }
+        let edits = removing ? nonblank : (nonblank.isEmpty ? [prefixes[0]] : prefixes)
+        let marker = removing ? "" : "# "
+        var replacement = "", cursor = blockStart
+        var newStart = selection.location, newEnd = NSMaxRange(selection)
+        for prefix in edits {
+            let offset = prefix.range.location
+            let removed = removing ? prefix.range.length : 0
+            replacement += source.substring(with: NSRange(location: cursor, length: offset - cursor)) + marker
+            cursor = offset + removed
+            // Keep a selected line start anchored before its new prefix. A caret follows it.
+            func shift(_ position: Int, followInsertion: Bool) -> Int {
+                guard position > offset || (position == offset && followInsertion) else { return 0 }
+                return marker.utf16.count - min(removed, position - offset)
+            }
+            newStart += shift(selection.location, followInsertion: selection.length == 0)
+            newEnd += shift(NSMaxRange(selection), followInsertion: true)
+        }
+        replacement += source.substring(with: NSRange(location: cursor, length: end - cursor))
+        let block = NSRange(location: blockStart, length: end - blockStart)
+        breakUndoCoalescing()
+        guard shouldChangeText(in: block, replacementString: replacement) else { return }
+        storage.replaceCharacters(in: block, with: replacement)
+        didChangeText()
+        setSelectedRange(NSRange(location: newStart, length: newEnd - newStart))
+        breakUndoCoalescing()
+    }
+
     override func keyDown(with event: NSEvent) {
         let modifiers = event.modifierFlags.intersection([.shift, .control, .option, .command])
+        if !isEditable, acceptsFind, modifiers.isDisjoint(with: [.command, .control]) {
+            let printable = event.characters?.unicodeScalars.contains {
+                !CharacterSet.controlCharacters.contains($0) && !(0xF700...0xF8FF).contains($0.value)
+            } ?? false
+            if printable || [51, 117, 36, 76, 48].contains(event.keyCode) {
+                onReadOnlyAttempt?()
+                return
+            }
+        }
         guard isEditable, !hasMarkedText(), modifiers == .shift, event.keyCode == 36 || event.keyCode == 76 else {
             super.keyDown(with: event)
             return
@@ -159,6 +250,7 @@ struct HostsTextEditor: NSViewRepresentable {
     let text: String
     let editable: Bool
     var isCurrent = true
+    var errorLine: Int?
     var focusOnOpen = false
     var placeholder = ""
     var accessibilityName: String?
@@ -166,6 +258,7 @@ struct HostsTextEditor: NSViewRepresentable {
     var onJump: ((UUID) -> Void)?
     var onLineCount: ((Int) -> Void)?
     var onEdit: (String) -> Void = { _ in }
+    var onReadOnlyAttempt: (() -> Void)?
     var onSelection: ((NSRange) -> Void)?
     var duplicateDocument: HostsDuplicateDocument?
     var duplicatePeers: [HostsDuplicateDocument] = []
@@ -192,8 +285,8 @@ struct HostsTextEditor: NSViewRepresentable {
         // TextKit asks only for ranges it draws. Keep a single line of token ranges
         // so color never changes the document, the undo stack or the pasteboard.
         private var line = NSRange()
-        private var tokens: [(NSRange, [NSAttributedString.Key: Any])] = []
-        private var duplicateRanges: [NSRange] = []
+        private var tokens: [(range: NSRange, color: NSColor)] = []
+        private static let nonWhitespace = CharacterSet.whitespacesAndNewlines.inverted
         var duplicateHover: HostsDuplicateHover?
         private var duplicateInput: HostsDuplicateInput?
         private var duplicateTask: Task<Void, Never>?
@@ -215,7 +308,6 @@ struct HostsTextEditor: NSViewRepresentable {
             duplicateTask?.cancel()
             duplicateInput = input
             // Hide stale ranges immediately; a changed document must never offer an old jump.
-            duplicateRanges = []
             duplicateHover?.update(HostsDuplicateReport())
             line = NSRange()
             editor.needsDisplay = true
@@ -226,10 +318,8 @@ struct HostsTextEditor: NSViewRepresentable {
                     let worker = Task.detached(priority: .userInitiated) { try input.find() }
                     let found = try await withTaskCancellationHandler { try await worker.value } onCancel: { worker.cancel() }
                     try Task.checkCancellation()
-                    guard let self, let editor, self.parent.isCurrent, self.duplicateInput == input else { return }
+                    guard let self, let editor, self.parent.isCurrent else { return }
                     self.duplicateHover?.update(found)
-                    self.duplicateRanges = Array(Set(found.groups.flatMap { $0.locations.filter { $0.document == 0 }.map(\.range) }))
-                        .sorted { $0.location < $1.location }
                     self.line = NSRange()
                     editor.needsDisplay = true
                     self.parent.onDuplicates?(found)
@@ -243,18 +333,18 @@ struct HostsTextEditor: NSViewRepresentable {
             let hash = source.range(of: "#", options: .literal, range: line)
             let end = hash.location == NSNotFound ? NSMaxRange(line) : hash.location
             let content = NSRange(location: line.location, length: end - line.location)
-            let start = source.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted, range: content)
+            let start = source.rangeOfCharacter(from: Self.nonWhitespace, range: content)
             if start.location != NSNotFound {
                 let rest = NSRange(location: start.location, length: end - start.location)
                 let space = source.rangeOfCharacter(from: .whitespacesAndNewlines, range: rest)
                 let firstToken = NSRange(location: rest.location, length: space.location == NSNotFound ? rest.length : space.location - rest.location)
                 if firstToken.length <= 45, HostSyntax.address(source.substring(with: firstToken)) != nil {
-                    tokens.append((firstToken, [.foregroundColor: HostsSyntaxTheme.ipAddress]))
+                    tokens.append((firstToken, HostsSyntaxTheme.ipAddress))
                     var scan = NSMaxRange(firstToken)
                     var hostIndex = 0
                     while scan < end {
                         let tail = NSRange(location: scan, length: end - scan)
-                        let hostStart = source.rangeOfCharacter(from: CharacterSet.whitespacesAndNewlines.inverted, range: tail)
+                        let hostStart = source.rangeOfCharacter(from: Self.nonWhitespace, range: tail)
                         guard hostStart.location != NSNotFound else { break }
                         let hostTail = NSRange(location: hostStart.location, length: end - hostStart.location)
                         let hostEnd = source.rangeOfCharacter(from: .whitespacesAndNewlines, range: hostTail)
@@ -262,9 +352,9 @@ struct HostsTextEditor: NSViewRepresentable {
                                                 length: hostEnd.location == NSNotFound ? hostTail.length : hostEnd.location - hostStart.location)
                         let key = HostSyntax.key(source.substring(with: hostRange))
                         if HostSyntax.protected.contains(key) {
-                            tokens.append((hostRange, [.foregroundColor: HostsSyntaxTheme.protectedHost]))
+                            tokens.append((hostRange, HostsSyntaxTheme.protectedHost))
                         } else if hostIndex > 0 {
-                            tokens.append((hostRange, [.foregroundColor: HostsSyntaxTheme.aliasHost]))
+                            tokens.append((hostRange, HostsSyntaxTheme.aliasHost))
                         }
                         hostIndex += 1
                         scan = NSMaxRange(hostRange)
@@ -272,7 +362,7 @@ struct HostsTextEditor: NSViewRepresentable {
                 }
             }
             if end < NSMaxRange(line) {
-                tokens.append((NSRange(location: end, length: NSMaxRange(line) - end), [.foregroundColor: HostsSyntaxTheme.comment]))
+                tokens.append((NSRange(location: end, length: NSMaxRange(line) - end), HostsSyntaxTheme.comment))
             }
         }
 
@@ -287,28 +377,23 @@ struct HostsTextEditor: NSViewRepresentable {
             guard screen else { return nil }
             guard let range, let storage = layoutManager.textStorage, index < storage.length else { return attrs }
             if !NSLocationInRange(index, line) { readLine(in: storage.mutableString, at: index) }
-            var span = line
-            var attributes: [NSAttributedString.Key: Any] = [:]
-            for (token, ink) in tokens where token.length > 0 {
-                if NSLocationInRange(index, token) {
-                    span = token
-                    attributes = ink
-                    break
-                } else if index < token.location {
-                    span.length = token.location - span.location
-                    break
-                } else {
-                    span = NSRange(location: NSMaxRange(token), length: NSMaxRange(line) - NSMaxRange(token))
-                }
-            }
-            // Intersect syntax spans with every diagnostic token, including IPs and comments.
-            var low = 0, high = duplicateRanges.count
+            var low = 0, high = tokens.count
             while low < high {
                 let mid = (low + high) / 2
-                if NSMaxRange(duplicateRanges[mid]) <= index { low = mid + 1 } else { high = mid }
+                if NSMaxRange(tokens[mid].range) <= index { low = mid + 1 } else { high = mid }
             }
-            if low < duplicateRanges.count {
-                let duplicate = duplicateRanges[low]
+            var span: NSRange
+            var attributes: [NSAttributedString.Key: Any] = [:]
+            if low < tokens.count, NSLocationInRange(index, tokens[low].range) {
+                span = tokens[low].range
+                attributes[.foregroundColor] = tokens[low].color
+            } else {
+                let start = low == 0 ? line.location : NSMaxRange(tokens[low - 1].range)
+                let end = low == tokens.count ? NSMaxRange(line) : tokens[low].range.location
+                span = NSRange(location: start, length: end - start)
+            }
+            // Intersect syntax spans with every diagnostic token, including IPs and comments.
+            if let duplicate = duplicateHover?.report.positions(atOrAfter: index).first?.range {
                 if NSLocationInRange(index, duplicate) {
                     span = NSIntersectionRange(span, duplicate)
                     attributes[.backgroundColor] = NSColor.systemOrange.withAlphaComponent(0.20)
@@ -397,6 +482,7 @@ struct HostsTextEditor: NSViewRepresentable {
 
     func updateNSView(_ pane: HostsEditorPane, context: Context) {
         context.coordinator.parent = self
+        pane.ruler.errorLine = errorLine
         context.coordinator.duplicateHover?.open = onDuplicateOpen
         guard let editor = pane.scroll.documentView as? PlainHostsView else { return }
         if isCurrent && !editor.acceptsFind { editor.focusAfterLayout() }
@@ -419,6 +505,7 @@ struct HostsTextEditor: NSViewRepresentable {
             context.coordinator.updating = false
         }
         editor.didJump = onJump
+        editor.onReadOnlyAttempt = onReadOnlyAttempt
         editor.pendingJump = isCurrent ? jump : nil
         editor.revealAfterLayout()
         context.coordinator.reportCount()
@@ -426,6 +513,7 @@ struct HostsTextEditor: NSViewRepresentable {
     }
 
     static func dismantleNSView(_ pane: HostsEditorPane, coordinator: Coordinator) {
+        (pane.scroll.documentView as? PlainHostsView)?.onReadOnlyAttempt = nil
         coordinator.cancelDuplicates()
         coordinator.duplicateHover?.dismantle()
     }

@@ -5,6 +5,7 @@ import AppKit
 private struct SyncCheckpoint: Codable {
     let account: String
     let hashes: [String: String]
+    let order: [UUID]?
     let date: Date
     let preferences: SyncedPreferences?
 }
@@ -261,9 +262,10 @@ struct DAVConnectionDraft: Codable, Equatable {
             let sameConflict = conflict?.local == local && conflict?.remote == server
             let choice = sameConflict ? side : nil
             // A missing local library is a fresh device, even if it still has an old checkpoint.
-            let base = remote != nil && model.hasSavedConfiguration ? checkpoint?.hashes ?? [:] : [:]
-            let previousPreferences = checkpoint?.preferences
-            let merge = try SyncMerge(local: local, remote: server, base: base,
+            let savedCheckpoint = checkpoint
+            let base = remote != nil && model.hasSavedConfiguration ? savedCheckpoint : nil
+            let previousPreferences = savedCheckpoint?.preferences
+            let merge = try SyncMerge(local: local, remote: server, base: base?.hashes ?? [:], previousOrder: base?.order,
                                       previousPreferences: remote == nil ? nil : previousPreferences, prefer: choice)
             if !merge.conflicts.isEmpty && choice == nil {
                 conflict = SyncConflict(names: merge.conflicts, local: local, remote: server)
@@ -288,7 +290,7 @@ struct DAVConnectionDraft: Codable, Equatable {
                 onPreferencesImported?()
             }
             let now = Date()
-            let saved = SyncCheckpoint(account: settings.account, hashes: merge.document.hashes, date: now,
+            let saved = SyncCheckpoint(account: settings.account, hashes: merge.document.hashes, order: merge.document.groups.map(\.id), date: now,
                                        preferences: includePreferences ? merge.document.preferences : previousPreferences)
             defaults.set(try JSONEncoder().encode(saved), forKey: Self.checkpointKey)
             lastSync = now

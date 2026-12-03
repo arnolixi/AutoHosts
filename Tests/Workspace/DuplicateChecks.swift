@@ -1,7 +1,28 @@
 import AppKit
 import SwiftUI
 
+@MainActor private func checkAliasColors() throws {
+    let line = "  192.0.2.1 first.test second.test  LOCALHOST. # 🐈\n" as NSString
+    let storage = NSTextStorage(string: line as String)
+    let layout = NSLayoutManager()
+    storage.addLayoutManager(layout)
+    let coordinator = HostsTextEditor(text: line as String, editable: true).makeCoordinator()
+    let spans: [(String, NSColor?)] = [("# 🐈\n", HostsSyntaxTheme.comment), ("LOCALHOST.", HostsSyntaxTheme.protectedHost),
+                                      ("192.0.2.1", HostsSyntaxTheme.ipAddress), (" first.test ", nil),
+                                      ("second.test", HostsSyntaxTheme.aliasHost)]
+    for (text, color) in spans {
+        let expected = line.range(of: text)
+        var range = NSRange(location: 0, length: line.length)
+        let attributes = coordinator.layoutManager(layout, shouldUseTemporaryAttributes: [:], forDrawingToScreen: true,
+                                                    atCharacterIndex: NSMaxRange(expected) - 1, effectiveRange: &range)
+        guard range == expected, (attributes?[.foregroundColor] as? NSColor) == color else {
+            throw HostsError("别名行的着色范围错误：\(text.debugDescription) \(range)")
+        }
+    }
+}
+
 @MainActor func checkDuplicateHighlights() throws {
+    try checkAliasColors()
     // All editor mutations below are direct test actions. Ignore physical input
     // delivered while the fixture temporarily becomes the foreground window.
     let keyboard = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { _ in nil }

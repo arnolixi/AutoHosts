@@ -54,13 +54,28 @@ struct SyncMerge {
     let conflicts: [String]
 
     init(local: SyncDocument, remote: SyncDocument, base: [String: String],
-         previousPreferences: SyncedPreferences? = nil, prefer: ConflictSide? = nil) throws {
+         previousOrder: [UUID]? = nil, previousPreferences: SyncedPreferences? = nil, prefer: ConflictSide? = nil) throws {
         try local.validate()
         try remote.validate()
         let left = Dictionary(uniqueKeysWithValues: local.groups.map { ($0.id, $0) })
         let right = Dictionary(uniqueKeysWithValues: remote.groups.map { ($0.id, $0) })
-        let order = remote.groups.map(\.id) + local.groups.map(\.id).filter { right[$0] == nil }
         var merged: [SyncedGroup] = [], conflicts: [String] = [], names = Set<String>()
+        let localOrder = local.groups.map(\.id), remoteOrder = remote.groups.map(\.id)
+        var localFirst = false
+        if let previousOrder {
+            let shared = Set(left.keys).intersection(right.keys)
+            let baseShared = previousOrder.filter(shared.contains)
+            let localShared = localOrder.filter(shared.contains), remoteShared = remoteOrder.filter(shared.contains)
+            if localShared != remoteShared && localShared != baseShared {
+                if remoteShared == baseShared { localFirst = true }
+                else {
+                    conflicts.append("分组顺序")
+                    localFirst = prefer != .remote
+                }
+            }
+        }
+        let order = localFirst ? localOrder + remoteOrder.filter { left[$0] == nil }
+                               : remoteOrder + localOrder.filter { right[$0] == nil }
         for id in order {
             let l = left[id], r = right[id], old = base[id.uuidString]
             let chosen: SyncedGroup?

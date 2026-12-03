@@ -4,13 +4,20 @@ import ServiceManagement
 
 @MainActor final class AppModel: ObservableObject {
     @Published private(set) var store = EditorLibrary() {
-        didSet { draftRevisions.removeAll(keepingCapacity: true) }
+        didSet {
+            groupIndices = Dictionary(uniqueKeysWithValues: store.library.groups.enumerated().map { ($0.element.id, $0.offset) })
+            draftRevisions.removeAll(keepingCapacity: true)
+            generatedTexts.removeAll(keepingCapacity: true)
+        }
     }
+    private var groupIndices: [UUID: Int] = [:]
+    private enum TextSource: Hashable { case draft(UUID), applied(String) }
+    private var generatedTexts: [TextSource: String] = [:]
     private var draftRevisions: [UUID: (group: Group, revision: String?)] = [:]
     @Published private(set) var pendingSystemDraft: SystemHostsDraft?
     var systemDraft: SystemHostsDraft? { pendingSystemDraft ?? store.system.draft }
     @Published private(set) var pendingText: [UUID: String] = [:]
-    @Published private(set) var syntaxIssues: [UUID: String] = [:]
+    @Published private(set) var syntaxIssues: [UUID: HostSyntax.Issue] = [:]
     var onConfigurationChange: (() -> Void)?
     private var autosave: Task<Void, Never>?
     private var saveDeadline: ContinuousClock.Instant?
@@ -27,15 +34,8 @@ import ServiceManagement
     private let writeHosts: (ApplyRequest) async throws -> Data
     var groups: [Group] { library.groups }
     var hasSavedConfiguration: Bool { libraryVersion != nil }
-    var selected: Group? { groups.first { $0.id == selection } }
+    var selected: Group? { selection.flatMap { groupIndices[$0] }.map { groups[$0] } }
     var active: [UUID: String] { document?.active ?? [:] }
-    // Other groups keep their applied revision when saving the current document.
-    func appliedPeers(excluding id: UUID?) -> [Group] {
-        groups.compactMap { group in
-            guard group.id != id, let revision = active[group.id] else { return nil }
-            return library.revisions[revision]
-        }
-    }
     func hasUnappliedDraft(_ group: Group) -> Bool {
         guard let revision = active[group.id] else { return false }
         if pendingText[group.id] != nil || syntaxIssues[group.id] != nil { return true }
@@ -62,8 +62,7 @@ import ServiceManagement
         guard savePendingText() else { return }
         do {
             try refreshLibrary()
-            let file = try HostsDocument(Data(contentsOf: hosts))
-            try adopt(file)
+            try refreshHosts()
             if libraryReadable { problem = nil }
         } catch {
             document = nil
@@ -78,10 +77,14 @@ import ServiceManagement
             alert.messageText = "有草稿尚未保存"
             alert.informativeText = (problem ?? "") + "\n可以先复制编辑框中的文字，或放弃未保存的编辑并从磁盘重新载入。"
             alert.addButton(withTitle: "继续编辑")
-            alert.addButton(withTitle: "放弃编辑并重新载入")
-            guard alert.runModal() == .alertSecondButtonReturn else { return }
-            pendingText.removeAll()
-            pendingSystemDraft = nil
+            alert.addButton(withTitle: "放弃编辑并重新载入").hasDestructiveAction = true
+            present(alert) { [weak self] response in
+                guard response == .alertSecondButtonReturn, let self else { return }
+                self.pendingText.removeAll()
+                self.pendingSystemDraft = nil
+                self.reload()
+            }
+            return
         }
         reload()
     }
@@ -92,12 +95,13 @@ import ServiceManagement
             let version = data.map(digest)
             if version != libraryVersion {
                 store = try data.map { try JSONDecoder().decode(EditorLibrary.self, from: $0) } ?? EditorLibrary()
-                syntaxIssues = [:]
+                var issues: [UUID: HostSyntax.Issue] = [:]
                 for group in groups {
-                    if let text = store.sources[group.id.uuidString], let issue = HostSyntax.paste(text).issues.first {
-                        syntaxIssues[group.id] = issue
-                    }
+                    guard let text = store.sources[group.id.uuidString] else { continue }
+                    do { try HostSyntax.readEntries(in: text, visit: { _ in }, onIssue: { throw $0 }) }
+                    catch let issue as HostSyntax.Issue { issues[group.id] = issue }
                 }
+                syntaxIssues = issues
                 libraryVersion = version
             }
             libraryReadable = true
@@ -106,13 +110,22 @@ import ServiceManagement
             throw HostsError("无法读取本地分组：\(error.localizedDescription)")
         }
     }
-    private func adopt(_ file: HostsDocument) throws {
+    @discardableResult private func refreshHosts() throws -> HostsDocument {
+        try adopt(Data(contentsOf: hosts))
+    }
+
+    @discardableResult private func adopt(_ bytes: Data) throws -> HostsDocument {
+        let cached = document.flatMap { $0.original == bytes ? $0 : nil }
+        let file = try cached ?? HostsDocument(bytes)
         var next = library
-        for (id, hash) in file.active where !next.groups.contains(where: { $0.id == id }) {
-            if let restored = next.revisions[hash], restored.id == id { next.groups.append(restored) }
+        if !file.active.isEmpty {
+            for (id, hash) in file.active where groupIndices[id] == nil {
+                if let restored = next.revisions[hash], restored.id == id { next.groups.append(restored) }
+            }
         }
-        if next.groups != library.groups { try persist(next) }
-        document = file
+        if next.groups.count != library.groups.count { try persist(next) }
+        if cached == nil { document = file }
+        return file
     }
     private func persist(_ next: Library, sources: [String: String]? = nil, system: SystemHostsManagement? = nil) throws {
         guard libraryReadable else { throw HostsError("分组文件无法读取，请先恢复本地数据。") }
@@ -137,8 +150,8 @@ import ServiceManagement
         guard !busy else { throw HostsError("正在应用系统配置，请稍后同步。") }
         try flushText()
         try refreshLibrary()
-        try adopt(HostsDocument(Data(contentsOf: hosts)))
-        return SyncDocument(groups: groups.map { SyncedGroup(id: $0.id, name: $0.name, text: store.text(for: $0)) })
+        try refreshHosts()
+        return SyncDocument(groups: groups.map { SyncedGroup(id: $0.id, name: $0.name, text: text(for: $0)) })
     }
 
     func checkSyncImport(_ incoming: SyncDocument, expected: SyncDocument) throws {
@@ -154,21 +167,37 @@ import ServiceManagement
         try checkSyncImport(incoming, expected: expected)
         guard incoming.groups != expected.groups else { return }
         let previous = Dictionary(uniqueKeysWithValues: groups.map { ($0.id, $0) })
-        var next = library, sources: [String: String] = [:], issues: [UUID: String] = [:]
-        next.groups = incoming.groups.map { item in
+        var next = library, sources: [String: String] = [:], issues: [UUID: HostSyntax.Issue] = [:]
+        next.groups = try incoming.groups.map { item in
             var group = previous[item.id] ?? Group(id: item.id, name: item.name)
             group.name = item.name
             sources[item.id.uuidString] = item.text
             do {
                 group.rules = try GroupSource.rules(item.text, previous: group.rules, applied: active[item.id].flatMap { library.revisions[$0]?.rules })
-            } catch { issues[item.id] = error.localizedDescription }
+            } catch let issue as HostSyntax.Issue { issues[item.id] = issue }
             return group
         }
         try persist(next, sources: sources)
         syntaxIssues = issues
         if let selection, !groups.contains(where: { $0.id == selection }) { self.selection = nil }
     }
-    func text(for group: Group) -> String { pendingText[group.id] ?? store.text(for: group) }
+    private func generatedText(_ source: TextSource, rules: [Rule]) -> String {
+        if let text = generatedTexts[source] { return text }
+        let text = GroupSource.text(for: rules)
+        generatedTexts[source] = text
+        return text
+    }
+
+    func text(for group: Group) -> String {
+        if let text = pendingText[group.id] ?? store.sources[group.id.uuidString] { return text }
+        // Resolve the live group even when a window still holds a pre-reload value.
+        guard let index = groupIndices[group.id] else { return GroupSource.text(for: group.rules) }
+        return generatedText(.draft(group.id), rules: groups[index].rules)
+    }
+
+    func appliedText(for group: Group, revision: String) -> String {
+        return generatedText(.applied(revision), rules: group.rules)
+    }
 
     func edit(_ text: String, in id: UUID) {
         pendingText[id] = text
@@ -179,7 +208,7 @@ import ServiceManagement
         guard !busy else { throw HostsError("正在应用配置，请稍候。") }
         try flushText()
         try refreshLibrary()
-        try adopt(HostsDocument(Data(contentsOf: hosts)))
+        try refreshHosts()
         var state = store.system
         state.enabled = enabled
         try persist(library, system: state)
@@ -195,7 +224,7 @@ import ServiceManagement
 
     func discardSystemDraft() throws {
         guard !busy else { throw HostsError("正在应用配置，请稍候。") }
-        try adopt(HostsDocument(Data(contentsOf: hosts)))
+        try refreshHosts()
         var state = store.system
         state.draft = nil
         try persist(library, system: state)
@@ -212,8 +241,7 @@ import ServiceManagement
               saved.baseVersion == draft.baseVersion, saved.text.utf8.elementsEqual(draft.text.utf8) else {
             throw HostsError("另一个窗口已修改系统草稿。请核对当前内容后再应用。")
         }
-        let current = try HostsDocument(Data(contentsOf: hosts))
-        try adopt(current)
+        let current = try refreshHosts()
         let base = current.baseText
         busy = true
         defer { busy = false }
@@ -224,7 +252,7 @@ import ServiceManagement
             do { try await apply(try appliedGroups(), replacementBase: draft.text) }
             catch {
                 // The helper may have written the file before its reply was lost.
-                if let actual = try? HostsDocument(Data(contentsOf: hosts)) { try? adopt(actual) }
+                _ = try? refreshHosts()
                 throw error
             }
         }
@@ -264,13 +292,13 @@ import ServiceManagement
         guard !pendingText.isEmpty || pendingSystemDraft != nil else { return }
         var next = library, sources = store.sources, issues = syntaxIssues
         for (id, text) in pendingText {
-            guard let index = next.groups.firstIndex(where: { $0.id == id }) else { throw HostsError("分组已删除，请复制尚未保存的文本。") }
+            guard let index = groupIndices[id] else { throw HostsError("分组已删除，请复制尚未保存的文本。") }
             sources[id.uuidString] = text
             let applied = active[id].flatMap { library.revisions[$0] }
             do {
                 next.groups[index].rules = try GroupSource.rules(text, previous: next.groups[index].rules, applied: applied?.rules)
                 issues[id] = nil
-            } catch { issues[id] = error.localizedDescription }
+            } catch let issue as HostSyntax.Issue { issues[id] = issue }
         }
         var state = store.system
         if let draft = pendingSystemDraft {
@@ -283,8 +311,8 @@ import ServiceManagement
     }
 
     func checkedDraft(_ group: Group) throws -> Group {
-        if let issue = syntaxIssues[group.id] { throw HostsError("「\(group.name)」\n\(issue)") }
-        return groups.first(where: { $0.id == group.id }) ?? group
+        if let issue = syntaxIssues[group.id] { throw HostsError("「\(group.name)」\n\(issue.message)") }
+        return groupIndices[group.id].map { groups[$0] } ?? group
     }
 
     func saveGroup(_ group: Group) throws {
@@ -300,6 +328,51 @@ import ServiceManagement
         try persist(next)
         selection = copy.id
     }
+    func moveGroup(_ id: UUID, to destinationIndex: Int) throws {
+        guard !busy else { throw HostsError("正在应用配置，请稍候。") }
+        try flushText()
+        var next = library
+        guard let source = next.groups.firstIndex(where: { $0.id == id }),
+              next.groups.indices.contains(destinationIndex) else { throw HostsError("分组已发生变化。") }
+        guard source != destinationIndex else { return }
+        let group = next.groups.remove(at: source)
+        next.groups.insert(group, at: destinationIndex)
+        try persist(next)
+    }
+
+    @discardableResult func duplicateGroup(_ source: Group) throws -> Group {
+        guard !busy else { throw HostsError("正在应用配置，请稍候。") }
+        try flushText()
+        var next = library
+        guard let index = next.groups.firstIndex(where: { $0.id == source.id }) else { throw HostsError("分组已删除。") }
+        let original = next.groups[index]
+        let names = Set(next.groups.map(\.name))
+        var name: String, number = 1
+        repeat {
+            let suffix = number == 1 ? " 副本" : " 副本 \(number)"
+            var prefix = original.name
+            while prefix.utf8.count + suffix.utf8.count > 256 { prefix.removeLast() }
+            name = prefix + suffix
+            number += 1
+        } while names.contains(name)
+        let copy = Group(name: name, rules: original.rules.map { Rule(domain: $0.domain, ip: $0.ip, note: $0.note) })
+        next.groups.insert(copy, at: index + 1)
+        var sources = store.sources
+        sources[copy.id.uuidString] = text(for: original)
+        try persist(next, sources: sources)
+        syntaxIssues[copy.id] = syntaxIssues[original.id]
+        selection = copy.id
+        return copy
+    }
+
+    func disableAllGroups() {
+        guard !active.isEmpty else { return }
+        perform {
+            try await self.apply([])
+            self.lastAction = "已停用所有分组"
+        }
+    }
+
     func delete(_ group: Group) throws {
         guard !busy, document != nil, active[group.id] == nil else { throw HostsError("请先停用分组。") }
         try flushText()
@@ -333,7 +406,7 @@ import ServiceManagement
         guard !busy else { throw HostsError("另一个配置操作正在进行。") }
         try flushText()
         try refreshLibrary()
-        try adopt(HostsDocument(Data(contentsOf: hosts)))
+        try refreshHosts()
         guard ids.isSubset(of: Set(groups.map(\.id))) else { throw HostsError("目标分组已被删除，请编辑网络规则。") }
         guard ids != Set(active.keys) else { return }
         let applied = try Dictionary(uniqueKeysWithValues: appliedGroups().map { ($0.id, $0) })
@@ -369,7 +442,7 @@ import ServiceManagement
             try await apply(target)
             problem = nil
         } catch {
-            if let current = try? HostsDocument(Data(contentsOf: hosts)) { try? adopt(current) }
+            _ = try? refreshHosts()
             throw error
         }
     }
@@ -397,8 +470,7 @@ import ServiceManagement
         // Persist revisions first so a crash or lost XPC reply can be reconciled from the hosts markers.
         try persist(next)
         let data = try await writeHosts(request)
-        let applied = try HostsDocument(data)
-        try adopt(applied)
+        let applied = try adopt(data)
         let retained = Set(doc.active.values).union(applied.active.values)
         var compact = library
         compact.revisions = compact.revisions.filter { retained.contains($0.key) }
@@ -409,7 +481,7 @@ import ServiceManagement
         perform {
             guard let doc = self.document else { throw HostsError("请先重新载入 hosts。") }
             let data = try await WriterClient.call(request: nil, restore: doc.version)
-            try self.adopt(HostsDocument(data))
+            try self.adopt(data)
             self.lastAction = "已恢复上一次写入前的配置"
         }
     }
@@ -439,10 +511,20 @@ import ServiceManagement
         if error is ApprovalNeeded {
             alert.addButton(withTitle: "打开系统设置")
             alert.addButton(withTitle: "稍后")
-            if alert.runModal() == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+            present(alert) { response in
+                if response == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+            }
         } else {
             alert.addButton(withTitle: "好")
-            alert.runModal()
+            present(alert)
+        }
+    }
+
+    private func present(_ alert: NSAlert, completion: @escaping (NSApplication.ModalResponse) -> Void = { _ in }) {
+        if let window = [NSApp.keyWindow, NSApp.mainWindow].compactMap({ $0 }).first(where: \.isVisible) {
+            alert.beginSheetModal(for: window.sheetParent ?? window, completionHandler: completion)
+        } else {
+            completion(alert.runModal())
         }
     }
 }

@@ -78,6 +78,13 @@ private func checkDuplicates() throws {
     let comments = try HostsDuplicateInput(documents: [source], options: .init(comments: true)).find()
     try require(comments.groups.first(where: { $0.key == key("duplicate.test") })?.locations.map(\.line) == [1, 2, 3], "注释中的裸域名未参与检测或位置错误")
     try require(comments.groups.first(where: { $0.key == key("dual.test") })?.locations.map(\.line) == [5, 6], "注释中的完整映射未参与检测")
+    let dual = try HostsDuplicateInput(documents: [.init(text: "# dual.test\n::1 dual.test\n127.0.0.1 dual.test")],
+                                      options: .init(comments: true)).find()
+    let positions = Array(dual.positions(atOrAfter: 3))
+    try require(dual.count == 2 && dual.locationCount == 3 && positions.count == 4 &&
+                positions[0].range == positions[1].range && positions[0].group != positions[1].group,
+                "跨地址族的同一注释需要两个跳转目标，但只计为一个位置")
+    try require(dual.positions(atOrAfter: NSMaxRange(positions[0].range)).count == 2, "高亮终点应跳过同一注释的两个目标")
     let addresses = HostsDuplicateDocument(text: "# 🐈 2001:0db8::1\n2001:db8::1 a.test b.test\n2001:0db8:0:0:0:0:0:1 c.test\n# 2001:db8::1")
     let ips = try HostsDuplicateInput(documents: [addresses], options: .init(domains: false, addresses: true)).find()
     try require(ips.count == 1 && ips.groups[0].key.value == "2001:db8::1" && ips.groups[0].locations.count == 2, "IP 规范化或同一行多个别名造成重复计数")
@@ -85,6 +92,12 @@ private func checkDuplicates() throws {
     try require(commentedIPs.groups[0].locations.count == 4 && commentedIPs.groups[0].locations.filter(\.comment).count == 2, "注释中的 IP 未完整列出")
     let none = try HostsDuplicateInput(documents: [addresses], options: .init(domains: false, addresses: false, comments: true)).find()
     try require(none.count == 0, "关闭所有检测仍返回结果")
+    let punctuation = "# 🐈【DuP.test.】，123.test；abc::1\nabc::1 dup.test 123.test"
+    let tokens = try HostsDuplicateInput(documents: [.init(text: punctuation)], options: .init(addresses: true, comments: true)).find()
+    try require(tokens.count == 3 && tokens.locationCount == 6, "注释分隔符、数字域名或十六进制开头的 IPv6 错误")
+    for hit in tokens.groups.flatMap(\.locations) {
+        try require((punctuation as NSString).substring(with: hit.range) == hit.match, "带表情的注释范围错位")
+    }
     let once = try HostsDuplicateInput(documents: [.init(text: "192.0.2.2 duplicate.test\n")]).find()
     try require(once.count == 0, "删除重复项后应清除提示")
     let incomplete = try HostsDuplicateInput(documents: [.init(text: "bad duplicate.test\n# 192.0.2.1 duplicate.test\n192.0.2.2 duplicate.test")]).find()

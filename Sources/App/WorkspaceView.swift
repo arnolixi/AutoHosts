@@ -40,9 +40,14 @@ struct WorkspaceView: View {
     let settings: () -> Void
     @AppStorage("workspaceShowsSidebar") private var showsSidebar = true
     @ViewState private var sheet: EditorSheet?
+    @ViewState private var draggedGroup: UUID?
+    @ViewState private var dropTarget: UUID?
     @ViewState private var discardingSystemDraft = false
     @ViewState private var groupToEnable: Group?
+    @ViewState private var groupToDelete: Group?
+    @ViewState private var confirmingRestore = false
     @ViewState private var showsOriginal = false
+    @ViewState private var readOnlyHint: UUID?
     @ViewState private var searching = false
     @ViewState private var jump: HostsJump?
     @ViewState private var lineCount = 1
@@ -62,10 +67,6 @@ struct WorkspaceView: View {
 
     private var showsSource: Bool { (showsOriginal || duplicatePreview != nil) && model.document != nil }
     private var title: String { duplicatePreview.map { $0.name + " · 生效版本" } ?? (showsSource ? "hosts 原文" : model.selected?.name ?? "系统 Hosts") }
-    private var titleSymbol: String {
-        if showsSource { return "doc.plaintext" }
-        return model.selected == nil ? "doc.badge.gearshape" : "doc.text"
-    }
 
     var body: some View {
         let hasDraft = model.hasDraft
@@ -78,95 +79,75 @@ struct WorkspaceView: View {
         .frame(minWidth: 560, minHeight: 300)
         .toolbar {
             ToolbarItem(placement: .navigation) {
-                Button { showsSidebar.toggle() } label: { Label("显示或隐藏侧栏", systemImage: "sidebar.left") }
-                    .help(showsSidebar ? "隐藏侧栏（⌃⌘S）" : "显示侧栏（⌃⌘S）")
+                Button { showsSidebar.toggle() } label: {
+                    Label("显示或隐藏侧栏", systemImage: "sidebar.left")
+                }
+                .help(showsSidebar ? "隐藏侧栏（⌃⌘S）" : "显示侧栏（⌃⌘S）")
             }
-            ToolbarItem(placement: .principal) {
-                Menu {
-                    Button { select(nil) } label: {
-                        Label(model.selection == nil && !showsSource ? "✓ 系统 Hosts" : "系统 Hosts", systemImage: "server.rack")
+
+            principalToolbarItem
+
+            primaryActionToolbarItems(hasDraft: hasDraft)
+
+            if model.document != nil, duplicatePreview == nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Picker("视图模式", selection: $showsOriginal) {
+                        Text("编辑").tag(false)
+                        Text("原文").tag(true)
                     }
-                    if !model.groups.isEmpty { Divider() }
-                    ForEach(model.groups) { group in
-                        Button { select(group.id) } label: {
-                            let current = !showsSource && model.selection == group.id
-                            let enabled = model.active[group.id] != nil
-                            Label((current ? "✓ " : "") + group.name + (enabled ? "（已启用）" : ""),
-                                  systemImage: enabled ? "checkmark.circle.fill" : "circle")
-                        }
+                    .pickerStyle(.segmented)
+                    .labelsHidden()
+                    .frame(width: 92)
+                    .help(showsOriginal ? "返回文档编辑视图（⌥⌘U）" : "对照当前生效的 /etc/hosts 完整原文（⌥⌘U）")
+                }
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                Button {
+                    if searching { searching = false }
+                    else { NotificationCenter.default.post(name: .searchAllHosts, object: nil) }
+                } label: {
+                    Label("全局搜索", systemImage: "magnifyingglass")
+                        .foregroundStyle(searching ? Color.accentColor : Color.primary)
+                }
+                .help("全局搜索（\(searchShortcuts.bindings.all.label)）")
+
+                Menu {
+                    Section("重复项检测范围") {
+                        HostsDuplicateSettings()
                     }
                 } label: {
-                    HStack(spacing: 6) {
-                        if let group = model.selected, !showsSource {
-                            Circle()
-                                .fill(model.active[group.id] != nil ? Color.green : Color.secondary.opacity(0.45))
-                                .frame(width: 6.5, height: 6.5)
-                        } else {
-                            Image(systemName: showsSource ? "doc.plaintext" : "server.rack")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.secondary)
-                        }
-                        Text(title)
-                            .font(.system(size: 13, weight: .semibold))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Image(systemName: "chevron.up.chevron.down")
-                            .font(.system(size: 9.5, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 3)
-                    .frame(maxWidth: 230)
+                    Label("查重规则", systemImage: duplicates.count > 0 ? "exclamationmark.triangle.fill" : "doc.on.doc")
+                        .foregroundStyle(duplicates.count > 0 ? Color.orange : Color.primary)
                 }
-                .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
-                .fixedSize(horizontal: false, vertical: true)
-                .help("切换文档 · " + title).accessibilityLabel("切换文档，当前为" + title)
-            }
-            ToolbarItemGroup(placement: .primaryAction) {
-                if showsSource {
-                    Button("完成") { showsOriginal = false; duplicatePreview = nil }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-                        .help("返回先前的文档（⌥⌘U）")
-                } else {
-                    if model.selected == nil, model.document != nil, !model.store.system.enabled {
-                        Button { setManagement(true) } label: {
-                            Label("接管系统 Hosts", systemImage: "pencil")
-                        }
-                        .disabled(model.busy)
-                        .help("在本机编辑系统 hosts，点击应用后写入")
-                    }
-                    if model.selected == nil, model.store.system.enabled, model.systemDraft != nil {
-                        Button("应用系统更改") {
-                            Task {
-                                do { try await model.applySystemDraft() }
-                                catch { model.report(error) }
-                            }
-                        }.buttonStyle(.borderedProminent).controlSize(.small).disabled(model.busy || model.document == nil)
-                    } else if hasDraft {
-                        Button(model.selected == nil ? "应用分组更改" : "应用更改") { model.applyDrafts() }
-                            .buttonStyle(.borderedProminent).controlSize(.small).disabled(model.busy)
-                            .help("应用已启用分组的草稿")
-                    }
-                    if model.selected == nil, model.systemDraft == nil, systemSelection.length > 0, let doc = model.document {
-                        let entries = GroupSource.selectedEntries(in: doc, range: systemSelection)
-                        Button("接管所选…") { sheet = .migrate(entries, doc.version) }
-                            .disabled(!canMigrate(entries))
-                    }
-                }
-                Button { NotificationCenter.default.post(name: .searchAllHosts, object: nil) } label: {
-                    Label("全局搜索", systemImage: "magnifyingglass")
-                }.help("全局搜索（\(searchShortcuts.bindings.all.label)）")
-                Menu {
-                    Button("查找当前文档（\(searchShortcuts.bindings.document.label)）") { NotificationCenter.default.post(name: .findHosts, object: nil) }
+                .help(duplicates.count > 0 ? "当前有 \(duplicates.count) 项重复 · 点击调整查重范围" : "重复项检测范围设置")
 
-                    if let document = model.document, !showsSource {
-                        Button("查看 hosts 原文（⌥⌘U）") { showsOriginal = true }
-                        if model.selected == nil {
+                Menu {
+                    Button("查找当前文档（\(searchShortcuts.bindings.document.label)）") {
+                        NotificationCenter.default.post(name: .findHosts, object: nil)
+                    }
+
+                    if !showsSource {
+                        if let group = model.selected {
+                            Divider()
+                            Button("保存到系统 Hosts（⌘S）") {
+                                if model.active[group.id] == nil { groupToEnable = group }
+                                else { writeGroup(group.id) }
+                            }
+                            .disabled(model.busy || model.document == nil)
+                            Button("重命名分组…") { sheet = .group(group) }
+                                .disabled(model.busy)
+                            Button("创建分组副本") {
+                                do { try model.duplicateGroup(group) } catch { model.report(error) }
+                            }
+                            .disabled(model.busy)
+                        } else if let document = model.document {
+                            Divider()
                             Button(model.store.system.enabled ? "暂停接管系统 Hosts" : "接管系统 Hosts") {
                                 setManagement(!model.store.system.enabled)
-                            }.disabled(model.busy)
+                            }
+                            .disabled(model.busy)
                             if model.systemDraft != nil {
                                 Button("放弃系统草稿…", role: .destructive) { discardingSystemDraft = true }
                                     .disabled(model.busy)
@@ -176,25 +157,44 @@ struct WorkspaceView: View {
                                 let entries = document.entries.filter(\.canMigrate)
                                 if entries.isEmpty { model.report(HostsError("当前没有可以转入分组的自定义映射。")) }
                                 else { sheet = .migrate(entries, document.version) }
-                            }.disabled(model.busy || model.systemDraft != nil || document.entries.isEmpty)
-                            let entries = GroupSource.selectedEntries(in: document, range: systemSelection)
+                            }
+                            .disabled(model.busy || model.systemDraft != nil || document.entries.isEmpty)
+                            let entries = document.selectedEntries(in: systemSelection)
                             Button("所选条目转为分组…") { sheet = .migrate(entries, document.version) }
                                 .disabled(!canMigrate(entries))
                         }
-                        Divider()
                     }
-                    Button("重新载入") { model.reloadFromWindow() }.disabled(model.busy)
-                    Button("恢复上次写入…") { confirmRestore(model) }.disabled(model.busy || model.document == nil)
+
                     Divider()
-                    Button("设置…", action: settings)
+                    Button("重新载入") { model.reloadFromWindow() }
+                        .disabled(model.busy)
+                    Button("恢复上次写入…") { confirmingRestore = true }
+                        .disabled(model.busy || model.document == nil)
                 } label: {
-                    Label("更多操作", systemImage: "ellipsis.circle")
+                    Label("文档操作", systemImage: "ellipsis.circle")
                 }
                 .menuIndicator(.hidden)
-                .help("更多操作")
+                .help("当前文档操作")
+
+                Button(action: settings) {
+                    Label("设置", systemImage: "gearshape")
+                }
+                .help("设置（⌘,）")
             }
         }
         .sheet(item: $sheet) { EditorView(model: model, item: $0) }
+        .alert("删除「\(groupToDelete?.name ?? "")」？", isPresented: Binding(
+            get: { groupToDelete != nil }, set: { if !$0 { groupToDelete = nil } }
+        ), presenting: groupToDelete) { group in
+            Button("取消", role: .cancel) {}
+            Button("删除分组", role: .destructive) {
+                do { try model.delete(group) } catch { model.report(error) }
+            }
+        } message: { group in Text("该分组和其中的 \(group.rules.count) 条草稿规则将从本地移除。") }
+        .alert("恢复上一次写入前的 hosts？", isPresented: $confirmingRestore) {
+            Button("取消", role: .cancel) {}
+            Button("恢复", role: .destructive) { model.restore() }
+        } message: { Text("系统映射和启用状态将回到上一次写入前，本地草稿会保留。") }
         .confirmationDialog("启用此分组并保存到系统 Hosts？", isPresented: Binding(
             get: { groupToEnable != nil }, set: { if !$0 { groupToEnable = nil } }
         ), presenting: groupToEnable) { group in
@@ -207,15 +207,19 @@ struct WorkspaceView: View {
                 do { try model.discardSystemDraft() } catch { model.report(error) }
             }
         } message: { Text("编辑框将载入磁盘上的系统 hosts。") }
-        .onChange(of: model.store.system.enabled) { _, _ in systemSelection = NSRange(location: 0, length: 0) }
+        .onChange(of: model.store.system.enabled) { _, _ in
+            readOnlyHint = nil
+            systemSelection = NSRange(location: 0, length: 0)
+        }
         .onChange(of: model.selection) { _, _ in
+            readOnlyHint = nil
             duplicates = HostsDuplicateReport()
             showsOriginal = false
             duplicatePreview = nil
             systemSelection = NSRange(location: 0, length: 0)
         }
-        .onChange(of: showsOriginal) { _, _ in duplicates = HostsDuplicateReport() }
-        .onChange(of: duplicatePreview) { _, _ in duplicates = HostsDuplicateReport() }
+        .onChange(of: showsOriginal) { _, _ in readOnlyHint = nil; duplicates = HostsDuplicateReport() }
+        .onChange(of: duplicatePreview) { _, _ in readOnlyHint = nil; duplicates = HostsDuplicateReport() }
         .onChange(of: model.document?.original) { _, _ in
             systemSelection = NSRange(location: 0, length: 0)
             if model.document == nil { showsOriginal = false }
@@ -241,6 +245,94 @@ struct WorkspaceView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: .toggleHostsSidebar)) { _ in showsSidebar.toggle() }
         .onReceive(NotificationCenter.default.publisher(for: .newGroup)) { _ in sheet = .group(nil) }
+    }
+
+    @ToolbarContentBuilder private func primaryActionToolbarItems(hasDraft: Bool) -> some ToolbarContent {
+        if duplicatePreview != nil {
+            ToolbarItem(placement: .primaryAction) {
+                Button("返回草稿") { duplicatePreview = nil }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .help("退出生效版本只读预览（⌥⌘U）")
+            }
+        } else if !showsSource {
+            if model.selected == nil, model.document != nil, !model.store.system.enabled {
+                ToolbarItem(placement: .primaryAction) {
+                    Button { setManagement(true) } label: {
+                        Label("接管编辑", systemImage: "pencil")
+                    }
+                    .disabled(model.busy)
+                    .help("在本机直接编辑系统 hosts，点击应用后写入")
+                }
+            }
+            if model.selected == nil, model.store.system.enabled, model.systemDraft != nil {
+                ToolbarItem(placement: .primaryAction) {
+                    Button("应用系统更改") {
+                        Task {
+                            do { try await model.applySystemDraft() }
+                            catch { model.report(error) }
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.busy || model.document == nil)
+                }
+            } else if hasDraft {
+                ToolbarItem(placement: .primaryAction) {
+                    Button(model.selected == nil ? "应用分组更改" : "应用更改") { model.applyDrafts() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(model.busy)
+                        .help("将已启用分组的草稿写入系统 hosts")
+                }
+            }
+            if model.selected == nil, model.systemDraft == nil, systemSelection.length > 0, let doc = model.document {
+                let entries = doc.selectedEntries(in: systemSelection)
+                if canMigrate(entries) {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button("所选转分组…") { sheet = .migrate(entries, doc.version) }
+                    }
+                }
+            }
+        }
+    }
+
+    @ToolbarContentBuilder private var principalToolbarItem: some ToolbarContent {
+        if #available(macOS 26.0, *) {
+            ToolbarItem(placement: .principal) {
+                headerDocumentBar
+            }
+            .sharedBackgroundVisibility(.hidden)
+        } else {
+            ToolbarItem(placement: .principal) {
+                headerDocumentBar
+            }
+        }
+    }
+
+    private var headerDocumentBar: some View {
+        HStack(spacing: 8) {
+            DocumentSwitcherPill(
+                title: title,
+                showsSource: showsSource,
+                selectedGroup: model.selected,
+                isGroupEnabled: model.selected.map { model.active[$0.id] != nil } ?? false,
+                isSystemManaged: model.store.system.enabled,
+                groups: model.groups,
+                activeIDs: Set(model.active.keys),
+                onSelect: select
+            )
+            if !showsSidebar, !showsSource, let group = model.selected {
+                CompactSwitch(
+                    label: group.name,
+                    isOn: model.active[group.id] != nil,
+                    isRowSelected: true,
+                    isDisabled: model.busy || model.document == nil
+                ) {
+                    model.toggle(group)
+                }
+            }
+        }
     }
 
     private func setManagement(_ enabled: Bool) {
@@ -321,7 +413,7 @@ struct WorkspaceView: View {
                 iconColor: (showsSource || model.selection == nil) ? .accentColor : .secondary,
                 selected: showsSource ? true : model.selection == nil,
                 isDimmed: false,
-                hasPendingDraft: model.store.system.enabled && (model.pendingSystemDraft != nil || model.systemDraft != nil),
+                hasPendingDraft: model.store.system.enabled && model.systemDraft != nil,
                 badgeText: model.store.system.enabled ? "已接管" : nil,
                 selectAction: { select(nil) }
             ) { EmptyView() }
@@ -363,7 +455,8 @@ struct WorkspaceView: View {
                             isDimmed: !isEnabled && !selected,
                             hasPendingDraft: issue == nil && model.hasUnappliedDraft(group),
                             badgeText: nil,
-                            helpText: issue.map { "\(group.name)\n\($0)" } ?? group.name,
+                            helpText: issue.map { "\(group.name)\n\($0.message)" } ?? group.name,
+                            renameAction: { if !model.busy { sheet = .group(group) } },
                             selectAction: { select(group.id) }
                         ) {
                             CompactSwitch(
@@ -375,13 +468,36 @@ struct WorkspaceView: View {
                                 model.toggle(group)
                             }
                         }
+                        .onDrag {
+                            draggedGroup = group.id
+                            let provider = NSItemProvider()
+                            provider.registerDataRepresentation(forTypeIdentifier: GroupDrop.type, visibility: .ownProcess) { complete in
+                                complete(Data(group.id.uuidString.utf8), nil)
+                                return nil
+                            }
+                            return provider
+                        }
+                        .overlay(alignment: insertionAlignment(for: group.id)) {
+                            if dropTarget == group.id && draggedGroup != group.id {
+                                Rectangle().fill(Color.accentColor).frame(height: 2).allowsHitTesting(false)
+                            }
+                        }
+                        .onDrop(of: [GroupDrop.type], delegate: GroupDrop(model: model, target: group.id,
+                                                                          dragged: $draggedGroup, highlighted: $dropTarget))
                         .contextMenu {
                             Button(isEnabled ? "停用分组" : "启用分组") { model.toggle(group) }
                                 .disabled(model.busy || model.document == nil)
                             Divider()
                             Button("重命名…") { sheet = .group(group) }
-                            Button("删除分组…", role: .destructive) { confirmDeleteGroup(group) }
-                                .disabled(isEnabled)
+                                .disabled(model.busy)
+                            Button("创建副本") {
+                                do { try model.duplicateGroup(group) } catch { model.report(error) }
+                            }.disabled(model.busy)
+                            Divider()
+                            Button("停用所有分组", action: model.disableAllGroups)
+                                .disabled(model.busy || model.active.isEmpty)
+                            Button("删除分组…", role: .destructive) { groupToDelete = group }
+                                .disabled(model.busy || model.document == nil || isEnabled)
                         }
                     }
                     if model.groups.isEmpty {
@@ -418,13 +534,15 @@ struct WorkspaceView: View {
                 Circle()
                     .fill(model.active.isEmpty ? Color.secondary.opacity(0.38) : Color.green)
                     .frame(width: 6, height: 6)
-                Text(model.groups.isEmpty ? "暂无分组" : "已启用 \(model.active.count) / \(model.groups.count) 个分组")
+                Text(model.groups.isEmpty ? "暂无分组" : "已启用 \(model.active.count) / \(model.groups.count)")
                     .font(.caption)
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
-                Spacer(minLength: 2)
-                SidebarIconButton(systemImage: "gearshape", label: "设置", help: "设置（⌘,）", action: settings)
+                Spacer(minLength: 4)
+                if !model.active.isEmpty {
+                    SidebarDisableAllButton(isDisabled: model.busy || model.document == nil, action: model.disableAllGroups)
+                }
             }
             .padding(.leading, 14)
             .padding(.trailing, 8)
@@ -455,6 +573,7 @@ struct WorkspaceView: View {
                         }
                         HostsTextEditor(text: source.text, editable: false, focusOnOpen: true,
                                         jump: jump, onJump: finishJump, onLineCount: { lineCount = $0 },
+                                        onReadOnlyAttempt: showReadOnlyHint,
                                         duplicateDocument: source, duplicatePeers: duplicatePreview != nil ? duplicatePreviewPeers : [],
                                         duplicateOptions: duplicateOptions,
                                         onDuplicates: { duplicates = $0 }, onDuplicateOpen: openDuplicate)
@@ -462,20 +581,54 @@ struct WorkspaceView: View {
                     }
                 }
             }.frame(maxWidth: .infinity, maxHeight: .infinity)
+            .overlay(alignment: .bottom) {
+                if readOnlyHint != nil {
+                    HStack(spacing: 8) {
+                        Image(systemName: "lock.fill")
+                        Text(duplicatePreview != nil ? "此生效版本仅供对照，点击右上角“返回草稿”继续编辑。"
+                             : (showsSource ? "完整 hosts 原文仅供只读对照，切回顶栏“编辑”即可修改。" : "接管后即可编辑系统 Hosts。"))
+                        if !showsSource {
+                            Button("接管系统 Hosts") { setManagement(true) }.controlSize(.small)
+                                .disabled(model.busy)
+                                .accessibilityIdentifier("read-only-takeover")
+                        }
+                    }
+                    .font(.callout)
+                    .padding(8)
+                    .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 6))
+                    .padding(8)
+                    .transition(.opacity)
+                }
+            }
+            .task(id: readOnlyHint) {
+                guard readOnlyHint != nil else { return }
+                do { try await Task.sleep(for: .seconds(2.8)) } catch { return }
+                withAnimation(.easeOut(duration: 0.2)) { readOnlyHint = nil }
+            }
             if !duplicates.groups.isEmpty {
                 Divider()
                 HostsDuplicatePanel(report: duplicates, expanded: $duplicatesExpanded, open: openDuplicate)
             }
             if let group = model.selected, !showsSource, let issue = model.syntaxIssues[group.id], model.pendingText[group.id] == nil {
                 Divider()
-                HStack(spacing: 7) {
-                    Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
-                    Text(issue).lineLimit(2).help(issue)
-                    Spacer(minLength: 0)
+                Button {
+                    let text = model.text(for: group) as NSString
+                    guard model.pendingText[group.id] == nil, NSMaxRange(issue.range) <= text.length else { return }
+                    jump = HostsJump(groupID: group.id, range: issue.range, match: text.substring(with: issue.range))
+                } label: {
+                    HStack(spacing: 7) {
+                        Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+                        Text(issue.message).lineLimit(2).help(issue.message)
+                        Spacer(minLength: 0)
+                        Text("定位")
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityIdentifier("locate-syntax-error")
                 .font(.callout)
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
                 .background(Color.orange.opacity(0.08))
             }
             if let message = model.problem {
@@ -494,6 +647,17 @@ struct WorkspaceView: View {
             Divider()
             statusBar(hasDraft: hasDraft)
         }.background(Color(nsColor: .windowBackgroundColor))
+    }
+
+    private func insertionAlignment(for target: UUID) -> Alignment {
+        guard dropTarget == target, let draggedGroup,
+              let from = model.groups.firstIndex(where: { $0.id == draggedGroup }),
+              let to = model.groups.firstIndex(where: { $0.id == target }) else { return .top }
+        return from < to ? .bottom : .top
+    }
+
+    private func showReadOnlyHint() {
+        withAnimation(.easeIn(duration: 0.15)) { readOnlyHint = UUID() }
     }
 
     private func statusBar(hasDraft: Bool) -> some View {
@@ -559,32 +723,14 @@ struct WorkspaceView: View {
                 .accessibilityIdentifier("duplicate-summary")
             }
 
-            Menu { HostsDuplicateSettings() } label: {
-                HStack(spacing: 3.5) {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 10))
-                    if duplicates.count == 0 {
-                        Text((duplicateDomains || duplicateAddresses) ? "查重" : "查重已关")
-                    }
-                }
-                .foregroundStyle(.secondary)
-                .padding(.horizontal, 5.5)
-                .padding(.vertical, 2)
-                .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
-            }
-            .menuStyle(.borderlessButton)
-            .menuIndicator(.hidden)
-            .fixedSize()
-            .help("重复检测设置")
-
             if let group = model.selected, !showsSource {
-                StatusDotSeparator()
+                if duplicates.count > 0 { StatusDotSeparator() }
                 Text("\(group.rules.count) 条映射")
                     .monospacedDigit()
                     .fixedSize()
             }
             if model.selected != nil || model.document != nil {
-                StatusDotSeparator()
+                if (model.selected != nil && !showsSource) || duplicates.count > 0 { StatusDotSeparator() }
                 Text("共 \(lineCount) 行").monospacedDigit().fixedSize()
             }
             if model.busy {
@@ -614,6 +760,7 @@ struct WorkspaceView: View {
         if let group = model.selected {
             let text = model.text(for: group)
             HostsTextEditor(text: text, editable: !model.busy, isCurrent: !showsSource,
+                            errorLine: model.pendingText[group.id] == nil ? model.syntaxIssues[group.id]?.line : nil,
                             placeholder: "# 输入 IP 和域名，例如 127.0.0.1  dev.test",
                             jump: jump?.groupID == group.id ? jump : nil, onJump: finishJump, onLineCount: { lineCount = $0 },
                             onEdit: { model.edit($0, in: group.id) },
@@ -628,7 +775,8 @@ struct WorkspaceView: View {
             HostsTextEditor(text: text, editable: managed && !model.busy, isCurrent: !showsSource,
                             focusOnOpen: managed, accessibilityName: "系统 hosts 文本",
                             jump: jump?.groupID == nil ? jump : nil, onJump: finishJump, onLineCount: { lineCount = $0 },
-                            onEdit: model.editSystem, onSelection: { systemSelection = $0 },
+                            onEdit: model.editSystem, onReadOnlyAttempt: managed ? nil : showReadOnlyHint,
+                            onSelection: { systemSelection = $0 },
                             duplicateDocument: HostsDuplicateDocument(name: "系统 Hosts", text: text),
                             duplicatePeers: model.duplicatePeers(excluding: nil), duplicateOptions: duplicateOptions,
                             onDuplicates: { duplicates = $0 }, onDuplicateOpen: openDuplicate)
@@ -637,25 +785,25 @@ struct WorkspaceView: View {
             ContentUnavailableView("无法读取 hosts", systemImage: "doc.text", description: Text("请检查 /etc/hosts 权限或点击重新载入。"))
         }
     }
-    private func confirmDeleteGroup(_ group: Group) {
-        let alert = NSAlert()
-        alert.messageText = "删除「\(group.name)」？"
-        alert.informativeText = "该分组和其中的 \(group.rules.count) 条草稿规则将从本地移除。"
-        alert.addButton(withTitle: "取消")
-        alert.addButton(withTitle: "删除分组")
-        if alert.runModal() == .alertSecondButtonReturn {
-            do { try model.delete(group) } catch { model.report(error) }
-        }
-    }
 }
 
-@MainActor func confirmRestore(_ model: AppModel) {
-    let alert = NSAlert()
-    alert.messageText = "恢复上一次写入前的 hosts？"
-    alert.informativeText = "系统映射和启用状态将回到上一次写入前，本地草稿会保留。"
-    alert.addButton(withTitle: "取消")
-    alert.addButton(withTitle: "恢复")
-    if alert.runModal() == .alertSecondButtonReturn { model.restore() }
+private struct GroupDrop: DropDelegate {
+    static let type = "local.autohosts.sidebar-group"
+    let model: AppModel
+    let target: UUID
+    @Binding var dragged: UUID?
+    @Binding var highlighted: UUID?
+
+    func validateDrop(info: DropInfo) -> Bool { dragged != nil && !model.busy && info.hasItemsConforming(to: [Self.type]) }
+    func dropEntered(info: DropInfo) { highlighted = target }
+    func dropExited(info: DropInfo) { if highlighted == target { highlighted = nil } }
+    func dropUpdated(info: DropInfo) -> DropProposal? { DropProposal(operation: .move) }
+    func performDrop(info: DropInfo) -> Bool {
+        defer { dragged = nil; highlighted = nil }
+        guard let dragged, let index = model.groups.firstIndex(where: { $0.id == target }) else { return false }
+        do { try model.moveGroup(dragged, to: index); return true }
+        catch { model.report(error); return false }
+    }
 }
 
 private struct SidebarRowView<Accessory: View>: View {
@@ -667,6 +815,7 @@ private struct SidebarRowView<Accessory: View>: View {
     let hasPendingDraft: Bool
     let badgeText: String?
     var helpText: String? = nil
+    var renameAction: (() -> Void)? = nil
     let selectAction: () -> Void
     @ViewBuilder let accessory: () -> Accessory
     @ViewState private var isHovered = false
@@ -707,6 +856,7 @@ private struct SidebarRowView<Accessory: View>: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .simultaneousGesture(TapGesture(count: 2).onEnded { renameAction?() })
             .help(helpText ?? name)
             accessory()
         }
@@ -829,5 +979,144 @@ private struct StatusPill: View {
         .padding(.vertical, 2)
         .background(tint.opacity(0.11), in: Capsule())
         .fixedSize()
+    }
+}
+
+private struct SidebarDisableAllButton: View {
+    let isDisabled: Bool
+    let action: () -> Void
+    @ViewState private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            Text("全部停用")
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(isHovered ? .primary : .secondary)
+                .padding(.horizontal, 6.5)
+                .padding(.vertical, 2)
+                .background(
+                    Color.primary.opacity(isHovered ? 0.11 : 0.06),
+                    in: Capsule()
+                )
+        }
+        .buttonStyle(.plain)
+        .disabled(isDisabled)
+        .onHover { isHovered = $0 }
+        .help("停用当前所有已启用的分组")
+        .accessibilityLabel("停用所有分组")
+    }
+}
+
+private struct DocumentSwitcherPill: View {
+    let title: String
+    let showsSource: Bool
+    let selectedGroup: Group?
+    let isGroupEnabled: Bool
+    let isSystemManaged: Bool
+    let groups: [Group]
+    let activeIDs: Set<UUID>
+    let onSelect: (UUID?) -> Void
+    @ViewState private var isHovered = false
+    @ViewState private var anchorView: NSView?
+
+    var body: some View {
+        Button(action: openMenu) {
+            HStack(spacing: 6) {
+                if selectedGroup != nil && !showsSource {
+                    Circle()
+                        .fill(isGroupEnabled ? Color.green : Color.secondary.opacity(0.5))
+                        .frame(width: 6.5, height: 6.5)
+                } else {
+                    Image(systemName: showsSource ? "doc.plaintext" : "server.rack")
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                }
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if selectedGroup == nil && !showsSource {
+                    Text(isSystemManaged ? "已接管" : "只读")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(isSystemManaged ? Color.accentColor : .secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background((isSystemManaged ? Color.accentColor : Color.primary).opacity(0.11), in: Capsule())
+                }
+                Image(systemName: "chevron.down")
+                    .font(.system(size: 9.5, weight: .bold))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 4)
+            .frame(maxWidth: 260)
+            .background(
+                isHovered ? Color.primary.opacity(0.08) : Color.clear,
+                in: Capsule()
+            )
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+        .background(PopupMenuAnchor(view: $anchorView))
+        .help("切换文档 · " + title)
+        .accessibilityLabel("切换文档，当前为" + title)
+    }
+
+    private func openMenu() {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        let handler = SwitcherMenuHandler(onSelect: onSelect)
+        objc_setAssociatedObject(menu, &SwitcherMenuHandler.key, handler, .OBJC_ASSOCIATION_RETAIN_NONATOMIC)
+
+        let sysItem = menu.addItem(withTitle: "系统 Hosts", action: #selector(SwitcherMenuHandler.pick(_:)), keyEquivalent: "")
+        sysItem.target = handler
+        sysItem.state = (!showsSource && selectedGroup == nil) ? .on : .off
+        sysItem.image = NSImage(systemSymbolName: "server.rack", accessibilityDescription: nil)
+        if isSystemManaged { sysItem.badge = NSMenuItemBadge(string: "已接管") }
+
+        if !groups.isEmpty {
+            menu.addItem(.separator())
+            menu.addItem(.sectionHeader(title: "配置分组"))
+            for group in groups {
+                let item = menu.addItem(withTitle: group.name, action: #selector(SwitcherMenuHandler.pick(_:)), keyEquivalent: "")
+                item.target = handler
+                item.representedObject = group.id
+                item.state = (!showsSource && selectedGroup?.id == group.id) ? .on : .off
+                item.image = NSImage(systemSymbolName: "doc.text", accessibilityDescription: nil)
+                if activeIDs.contains(group.id) {
+                    item.badge = NSMenuItemBadge(string: "已启用")
+                }
+            }
+        }
+
+        if let anchorView {
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: anchorView.bounds.height + 4), in: anchorView)
+        } else if let event = NSApp.currentEvent, let view = NSApp.keyWindow?.contentView {
+            NSMenu.popUpContextMenu(menu, with: event, for: view)
+        }
+    }
+}
+
+@MainActor private final class SwitcherMenuHandler: NSObject {
+    static var key: UInt8 = 0
+    let onSelect: (UUID?) -> Void
+    init(onSelect: @escaping (UUID?) -> Void) { self.onSelect = onSelect }
+    @objc func pick(_ sender: NSMenuItem) {
+        onSelect(sender.representedObject as? UUID)
+    }
+}
+
+private struct PopupMenuAnchor: NSViewRepresentable {
+    @Binding var view: NSView?
+    final class FlippedAnchor: NSView { override var isFlipped: Bool { true } }
+    func makeNSView(context: Context) -> NSView {
+        let v = FlippedAnchor()
+        DispatchQueue.main.async { view = v }
+        return v
+    }
+    func updateNSView(_ nsView: NSView, context: Context) {
+        if view !== nsView { DispatchQueue.main.async { view = nsView } }
     }
 }

@@ -11,6 +11,10 @@ import SwiftUI
     let previousWindowsMenu = NSApp.windowsMenu
     defer { NSApp.mainMenu = previousMenu; NSApp.windowsMenu = previousWindowsMenu }
     app.buildMenu()
+    guard let about = NSApp.mainMenu?.items.first?.submenu?.items.first,
+          about.title == "关于 AutoHosts", about.action == #selector(AppDelegate.showAbout) else {
+        throw HostsError("应用菜单缺少原生关于面板入口")
+    }
 
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
@@ -24,6 +28,7 @@ import SwiftUI
     let window = app.window!
     defer { window.delegate = nil; window.contentViewController = nil; window.close() }
     settle()
+    try focusTestWindow(window)
 
     func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
     func event(_ code: UInt16, _ chars: String, _ modifiers: NSEvent.ModifierFlags, in window: NSWindow) -> NSEvent {
@@ -46,6 +51,22 @@ import SwiftUI
         throw HostsError("⌘S 未写入测试系统 hosts")
     }
     print("✓ 通过文件菜单快捷键 ⌘S 保存系统 hosts")
+    try focusTestWindow(window)
+    guard let text = descendants(window.contentView!).compactMap({ $0 as? PlainHostsView }).first(where: { $0.isEditable && $0.acceptsFind }),
+          window.makeFirstResponder(text) else { throw HostsError("未找到可接收快捷键的编辑器") }
+    text.setSelectedRange(NSRange(location: 0, length: edited.utf16.count))
+    settle(0.1)
+    guard dispatch(44, .command) else {
+        let target = NSApp.target(forAction: #selector(PlainHostsView.toggleComment(_:))) as? PlainHostsView
+        throw HostsError("⌘/ 未送达编辑器：前台窗口=\(window.isKeyWindow)，正文有焦点=\(window.firstResponder === text)，菜单目标为正文=\(target === text)")
+    }
+    settle()
+    guard text.string == "# 127.0.0.1 localhost\n# 192.0.2.41 shortcut.test\n", dispatch(6, .command) else {
+        throw HostsError("⌘/ 或 ⌘Z 多行操作未生效")
+    }
+    settle()
+    guard text.string == edited else { throw HostsError("⌘Z 未一次撤销所有注释") }
+    print("✓ 通过编辑菜单快捷键 ⌘/ 切换多行注释、⌘Z 一次撤销")
     guard dispatch(3, [.command,.shift]) else { throw HostsError("默认 ⇧⌘F 没有触发菜单") }
     settle()
     guard descendants(window.contentView!).contains(where: { $0 is NSSearchField }) else { throw HostsError("默认快捷键未打开全局搜索") }
@@ -56,9 +77,7 @@ import SwiftUI
     panel.makeKeyAndOrderFront(nil)
     defer { panel.contentViewController = nil; panel.close() }
     settle()
-    guard panel.isKeyWindow else {
-        throw HostsError("快捷键录制测试需要前台窗口。请解锁 Mac 并让测试窗口保持在前台，再运行 Scripts/test.sh --ui。")
-    }
+    try focusTestWindow(panel)
     guard let recorder = descendants(panel.contentView!).compactMap({ $0 as? ShortcutRecordButton })
         .first(where: { $0.accessibilityLabel() == "全局搜索快捷键" }) else { throw HostsError("缺少全局搜索录制控件") }
 
@@ -71,11 +90,14 @@ import SwiftUI
     guard preferences.bindings == SearchBindings(), panel.firstResponder === recorder else { throw HostsError("编辑命令冲突未保留旧快捷键") }
     press(53, "\u{1B}", [])
     guard recorder.title == SearchBindings().all.label else { throw HostsError("Esc 未取消录制") }
+    try focusTestWindow(panel)
     recorder.performClick(nil)
     press(37, "L", [.shift,.command])
     let custom = SearchShortcut("l", [.command,.shift])
-    guard preferences.bindings.all == custom, SearchShortcutPreferences(defaults: defaults).bindings.all == custom,
-          recorder.title == custom.label else { throw HostsError("录制或持久化 ⇧⌘L 失败") }
+    guard waitForUI({ preferences.bindings.all == custom && recorder.title == custom.label }),
+          SearchShortcutPreferences(defaults: defaults).bindings.all == custom else {
+        throw HostsError("录制或持久化 ⇧⌘L 失败：当前绑定=\(preferences.bindings.all.label)，按钮=\(recorder.title)，前台窗口=\(panel.isKeyWindow)")
+    }
     panel.orderOut(nil)
     window.makeKeyAndOrderFront(nil)
     settle()

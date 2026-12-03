@@ -3,13 +3,14 @@ import SwiftUI
 
 extension AppModel {
     func duplicatePeers(excluding id: UUID?) -> [HostsDuplicateDocument] {
-        appliedPeers(excluding: id).map { applied in
-            let current = groups.first { $0.id == applied.id }
-            if let current, !hasUnappliedDraft(current) {
+        groups.compactMap { current in
+            guard current.id != id, let revision = active[current.id],
+                  let applied = store.library.revisions[revision], applied.id == current.id else { return nil }
+            if !hasUnappliedDraft(current) {
                 return HostsDuplicateDocument(groupID: current.id, name: current.name, text: text(for: current))
             }
-            return HostsDuplicateDocument(groupID: applied.id, name: current?.name ?? applied.name,
-                text: EditorLibrary().text(for: applied), snapshot: true)
+            return HostsDuplicateDocument(groupID: applied.id, name: current.name,
+                                          text: appliedText(for: applied, revision: revision), snapshot: true)
         }
     }
 }
@@ -18,12 +19,11 @@ struct HostsDuplicateSettings: View {
     @AppStorage(HostsDuplicateOptions.domainsKey) private var domains = true
     @AppStorage(HostsDuplicateOptions.addressesKey) private var addresses = false
     @AppStorage(HostsDuplicateOptions.commentsKey) private var comments = false
-    var inMenu = true
 
     var body: some View {
         Toggle("检查重复域名", isOn: $domains)
         Toggle("检查重复 IP 地址", isOn: $addresses)
-        if inMenu { Divider() }
+        Divider()
         Toggle("包含注释中的域名和 IP", isOn: $comments)
     }
 }
@@ -204,7 +204,6 @@ struct HostsDuplicatePanel: View {
     weak var editor: NSTextView?
     var open: ((HostsDuplicateDocument, HostsDuplicateOccurrence) -> Void)?
     private(set) var report = HostsDuplicateReport()
-    private var positions: [(NSRange, [Int])] = []
     private var tracking: NSTrackingArea?
     private var pending: DispatchWorkItem?
     private var closing: DispatchWorkItem?
@@ -223,36 +222,26 @@ struct HostsDuplicatePanel: View {
     func update(_ report: HostsDuplicateReport) {
         close()
         self.report = report
-        var indexed: [Int: (NSRange, [Int])] = [:]
-        for (group, item) in report.groups.enumerated() {
-            for hit in item.locations where hit.document == 0 {
-                if indexed[hit.range.location] == nil { indexed[hit.range.location] = (hit.range, []) }
-                indexed[hit.range.location]?.1.append(group)
-            }
-        }
-        positions = indexed.values.sorted { $0.0.location < $1.0.location }
     }
 
     func groups(at index: Int) -> (NSRange, [HostsDuplicateGroup])? {
-        var low = 0, high = positions.count
-        while low < high {
-            let mid = (low + high) / 2
-            if positions[mid].0.location <= index { low = mid + 1 } else { high = mid }
-        }
-        guard low > 0, NSLocationInRange(index, positions[low - 1].0) else { return nil }
-        let item = positions[low - 1]
-        return (item.0, item.1.map { report.groups[$0] })
+        let positions = report.positions(atOrAfter: index)
+        guard let range = positions.first?.range, NSLocationInRange(index, range) else { return nil }
+        let matches = positions.prefix { $0.range == range }
+        return (range, matches.map { report.groups[$0.group] })
     }
 
     @objc(mouseMoved:) func mouseMoved(with event: NSEvent) {
         guard let editor, let layout = editor.layoutManager, let container = editor.textContainer,
-              !positions.isEmpty else { return }
+              !report.groups.isEmpty else { return }
         let point = editor.convert(event.locationInWindow, from: nil)
         let local = NSPoint(x: point.x - editor.textContainerOrigin.x, y: point.y - editor.textContainerOrigin.y)
         let glyph = layout.glyphIndex(for: local, in: container)
         guard glyph < layout.numberOfGlyphs,
-              layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).insetBy(dx: -2, dy: 0).contains(local),
-              let (range, _) = groups(at: layout.characterIndexForGlyph(at: glyph)) else { scheduleClose(); return }
+              layout.boundingRect(forGlyphRange: NSRange(location: glyph, length: 1), in: container).insetBy(dx: -2, dy: 0).contains(local)
+        else { scheduleClose(); return }
+        let index = layout.characterIndexForGlyph(at: glyph)
+        guard let range = report.positions(atOrAfter: index).first?.range, NSLocationInRange(index, range) else { scheduleClose(); return }
         closing?.cancel()
         if shownRange == range { return }
         pending?.cancel()

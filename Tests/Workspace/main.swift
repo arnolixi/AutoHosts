@@ -10,6 +10,21 @@ import SwiftUI
     }
 }
 
+@MainActor func waitForUI(_ condition: () -> Bool) -> Bool {
+    let deadline = Date().addingTimeInterval(2)
+    while !condition() && Date() < deadline { settle(0.05) }
+    return condition()
+}
+
+@MainActor func focusTestWindow(_ window: NSWindow) throws {
+    if window.isKeyWindow && NSApp.isActive { return }
+    window.makeKeyAndOrderFront(nil)
+    NSApp.activate(ignoringOtherApps: true)
+    guard waitForUI({ window.isKeyWindow && NSApp.isActive }) else {
+        throw HostsError("测试窗口未取得焦点：应用前台=\(NSApp.isActive)，窗口附有弹窗=\(window.attachedSheet != nil)")
+    }
+}
+
 @MainActor private func editors(in view: NSView) -> [NSTextView] {
     if let text = view as? NSTextView, !text.isFieldEditor { return [text] }
     return view.subviews.flatMap(editors)
@@ -28,7 +43,75 @@ import SwiftUI
     return nil
 }
 
+@MainActor private func click(_ point: NSPoint, in window: NSWindow) {
+    for type: NSEvent.EventType in [.leftMouseDown, .leftMouseUp] {
+        let event = NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                       windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
+        NSApp.sendEvent(event)
+    }
+}
+
+@MainActor private func checkComments(in text: NSTextView, model: AppModel, group: Group) throws {
+    let cases: [(String, Int, Int, String, Int, Int)] = [
+        ("  🐈", 4, 0, "  # 🐈", 6, 0),
+        ("  # 🐈", 6, 0, "  🐈", 4, 0),
+        ("a\r\n  b\r\nc", 0, 8, "# a\r\n  # b\r\nc", 0, 12),
+        ("  #a\r\n\t#  b", 2, 9, "  a\r\n\t b", 2, 6),
+        (" # old\n\nnew", 0, 11, " # # old\n# \n# new", 0, 17),
+        ("# a\n \n# b", 0, 9, "a\n \nb", 0, 5),
+        ("a\r\n", 3, 0, "a\r\n# ", 5, 0),
+        ("", 0, 0, "# ", 2, 0)
+    ]
+    for (initial, start, length, expected, newStart, newLength) in cases {
+        model.edit(initial, in: group.id)
+        settle()
+        text.window?.makeFirstResponder(text)
+        text.setSelectedRange(NSRange(location: start, length: length))
+        guard NSApp.sendAction(#selector(PlainHostsView.toggleComment(_:)), to: text, from: nil) else { throw HostsError("未收到切换注释操作") }
+        settle()
+        guard text.string.utf8.elementsEqual(expected.utf8), text.selectedRange() == NSRange(location: newStart, length: newLength),
+              model.text(for: group) == expected else { throw HostsError("切换注释异常：\(text.string.debugDescription) \(text.selectedRange())") }
+        guard NSApp.sendAction(#selector(PlainHostsView.undo(_:)), to: text, from: nil) else { throw HostsError("未收到撤销操作") }
+        settle()
+        guard text.string == initial else { throw HostsError("一次撤销未还原注释") }
+    }
+    print("✓ 注释、取消注释、混合与空行、CRLF、UTF-16 选区和单步撤销")
+}
+
+@MainActor private func checkStatusMenu(model: AppModel, group: Group) throws {
+    let app = AppDelegate()
+    app.model = model
+    let menu = NSMenu()
+    app.menuNeedsUpdate(menu)
+    guard menu.items.first?.isSectionHeader == true, menu.item(withTitle: "暂无分组")?.isEnabled == false else {
+        throw HostsError("空菜单的分区标题或占位项异常")
+    }
+    try model.saveGroup(group)
+    model.toggle(group)
+    settle()
+    model.edit("::1 menu.test", in: group.id)
+    app.menuNeedsUpdate(menu)
+    guard menu.item(withTitle: group.name)?.badge?.stringValue == "待应用",
+          menu.item(withTitle: "应用分组更改")?.isEnabled == true,
+          menu.item(withTitle: "停用所有分组")?.image?.isTemplate == true else { throw HostsError("菜单缺少草稿状态或批量操作") }
+    menu.performActionForItem(at: menu.indexOfItem(withTitle: "应用分组更改"))
+    settle()
+    guard !model.hasDraft else { throw HostsError("菜单应用草稿失败") }
+    model.edit("unfinished", in: group.id)
+    app.menuNeedsUpdate(menu)
+    guard menu.item(withTitle: group.name)?.badge?.stringValue == "格式有误" else { throw HostsError("菜单缺少语法错误标记") }
+    menu.performActionForItem(at: menu.indexOfItem(withTitle: "停用所有分组"))
+    settle()
+    app.menuNeedsUpdate(menu)
+    guard model.active.isEmpty, menu.item(withTitle: "停用所有分组") == nil else { throw HostsError("菜单停用全部分组失败") }
+    try model.delete(group)
+    print("✓ 菜单栏空状态、草稿和格式徽标、应用更改与全部停用")
+}
+
 @MainActor private func checkWorkspace() throws {
+    // Editor input here is delivered directly. Keep physical keystrokes out of the fixture's undo history.
+    let keyboard = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp]) { _ in nil }
+    defer { if let keyboard { NSEvent.removeMonitor(keyboard) } }
     let name = "local.autohosts.workspace-test." + UUID().uuidString
     let defaults = UserDefaults(suiteName: name)!
     let folder = FileManager.default.temporaryDirectory.appendingPathComponent(name)
@@ -42,6 +125,12 @@ import SwiftUI
     let aliases = (1...90).map { "alias-\($0).example.test" }.joined(separator: " ")
     let original = "# 公共配置\r\n127.0.0.1 localhost\r\n192.0.2.1 " + aliases + "\r\n# 最后一行"
     try Data(original.utf8).write(to: hosts)
+    let menuHosts = folder.appendingPathComponent("menu-hosts")
+    try Data(original.utf8).write(to: menuHosts)
+    let menuWriter = FileTransaction(hosts: menuHosts, backups: folder.appendingPathComponent("backups"))
+    let menuModel = AppModel(storageURL: folder.appendingPathComponent("menu-groups.json"), hosts: menuHosts,
+                             writeHosts: { try menuWriter.apply($0) })
+    try checkStatusMenu(model: menuModel, group: Group(name: "菜单分组"))
     let model = AppModel(storageURL: folder.appendingPathComponent("groups.json"), hosts: hosts,
                          writeHosts: { _ in throw HostsError("界面验证不应写入 hosts") })
     let group = Group(name: "办公室")
@@ -57,7 +146,7 @@ import SwiftUI
     window.contentViewController = NSHostingController(rootView: WorkspaceView(model: model, searchShortcuts: SearchShortcutPreferences(defaults: defaults), settings: {}).defaultAppStorage(defaults))
     window.setFrame(NSRect(x: 80, y: 100, width: 800, height: 490), display: true)
     window.makeKeyAndOrderFront(nil)
-    defer { window.contentViewController = nil; window.close() }
+    defer { window.contentViewController = nil; window.contentView = nil; window.close() }
     NSApp.activate(ignoringOtherApps: true)
     settle()
 
@@ -109,10 +198,48 @@ import SwiftUI
         throw HostsError("撤销或测试文件校验失败")
     }
     print("✓ 紧凑编辑区、折叠侧栏、完整原文、长行换行、查找、光标与撤销")
+    try checkComments(in: text, model: model, group: group)
+    let invalid = draft + "\r\n# 🐈\r\n  invalid line"
+    model.edit(invalid, in: group.id)
+    guard model.savePendingText() else { throw HostsError("无法保存格式有误的草稿") }
+    settle()
+    text.setSelectedRange(.init(location: 0, length: 0))
+    text.scrollRangeToVisible(text.selectedRange())
+    // The diagnostic bar is immediately below the editor, above the status bar.
+    let editorFrame = scroll.convert(scroll.bounds, to: nil)
+    click(NSPoint(x: editorFrame.midX, y: editorFrame.minY - 12), in: window)
+    settle()
+    let range = (invalid as NSString).range(of: "  invalid line")
+    guard window.firstResponder === text, text.selectedRange() == range, text.visibleRect.minY > 0,
+          (scroll.superview as? HostsEditorPane)?.ruler.errorLine == 92,
+          let storage = text.textStorage, storage.attribute(.backgroundColor, at: range.location, effectiveRange: nil) == nil,
+          storage.attribute(.underlineStyle, at: range.location, effectiveRange: nil) == nil, text.string == invalid else {
+        throw HostsError("格式错误定位、行号或纯文本属性异常")
+    }
+    model.edit(draft, in: group.id)
+    guard model.savePendingText() else { throw HostsError("无法保存修复后的草稿") }
+    settle()
+    guard (scroll.superview as? HostsEditorPane)?.ruler.errorLine == nil else { throw HostsError("修复后仍有错误标记") }
+    print("✓ 点击错误提示后定位、聚焦并滚动到错行，修复后清除标记")
     model.selection = nil
     settle()
     guard let readOnly = editors(in: content).first, !readOnly.isEditable else { throw HostsError("系统初始状态应为只读") }
-    try model.setSystemManagement(true)
+    window.makeFirstResponder(readOnly)
+    readOnly.moveDown(nil)
+    let selected = readOnly.selectedRange()
+    key(readOnly, shift: false)
+    settle()
+    guard readOnly.string == original, readOnly.selectedRange() == selected,
+          let pane = readOnly.enclosingScrollView?.superview else { throw HostsError("只读输入或选区异常") }
+    let frame = pane.convert(pane.bounds, to: nil)
+    let takeover = NSPoint(x: frame.midX + 70, y: frame.minY + 24)
+    settle(3.1)
+    click(takeover, in: window)
+    settle()
+    guard !model.store.system.enabled else { throw HostsError("只读提示未自动消失") }
+    key(readOnly, shift: false)
+    settle()
+    click(takeover, in: window)
     settle()
     guard let system = editors(in: content).first(where: { $0.isEditable }), system.allowsUndo else {
         throw HostsError("接管后未显示可编辑的系统正文")
@@ -222,6 +349,35 @@ import SwiftUI
           try Data(contentsOf: hosts) == Data(original.utf8) else { throw HostsError("未从原文正确定位到系统草稿的注释映射") }
     print("✓ 同域名跨配置、键盘选择和系统草稿跳转")
 
+    let other = AppModel(storageURL: folder.appendingPathComponent("groups.json"), hosts: hosts)
+    try other.saveGroup(Group(name: "另一个窗口的分组"))
+    let unsaved = "# 未保存的修改"
+    model.edit(unsaved, in: group.id)
+    func buttons(_ view: NSView) -> [NSButton] {
+        if let button = view as? NSButton { return [button] }
+        return view.subviews.flatMap(buttons)
+    }
+    for discard in [false, true] {
+        try focusTestWindow(window)
+        model.reloadFromWindow()
+        guard waitForUI({ window.attachedSheet?.isVisible == true }), let view = window.attachedSheet?.contentView else {
+            throw HostsError("重载确认未挂载到主窗口")
+        }
+        let choices = buttons(view)
+        guard let destructive = choices.first(where: { $0.title == "放弃编辑并重新载入" }), destructive.hasDestructiveAction,
+              let cancel = choices.first(where: { $0.title == "继续编辑" }) else { throw HostsError("重载确认缺少危险操作或取消按钮") }
+        (discard ? destructive : cancel).performClick(nil)
+        guard waitForUI({ window.attachedSheet == nil && (model.pendingText[group.id] == nil) == discard }) else {
+            throw HostsError("重载确认未按选择保留或放弃草稿")
+        }
+    }
+    try focusTestWindow(window)
+    model.report(HostsError("窗口错误提示测试"))
+    guard waitForUI({ window.attachedSheet?.isVisible == true }), let view = window.attachedSheet?.contentView,
+          let dismiss = buttons(view).first(where: { $0.title == "好" }) else { throw HostsError("错误弹窗未挂载到主窗口") }
+    dismiss.performClick(nil)
+    guard waitForUI({ window.attachedSheet == nil }) else { throw HostsError("错误弹窗未关闭") }
+    print("✓ 重载危险操作、取消保留草稿、确认后重载及窗口错误提示")
 }
 
 MainActor.assumeIsolated {
@@ -230,7 +386,9 @@ MainActor.assumeIsolated {
     NSApp.finishLaunching()
     do {
         if !CommandLine.arguments.contains("--duplicates") {
-            try checkFindBarLayout(); try checkWorkspace(); try checkSearchShortcuts()
+            try autoreleasepool { try checkFindBarLayout() }
+            try autoreleasepool { try checkWorkspace() }
+            try checkSearchShortcuts()
         }
         try checkDuplicateHighlights()
     }
